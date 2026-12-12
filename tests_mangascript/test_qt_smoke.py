@@ -89,3 +89,82 @@ def test_pageview_zoom(qapp, tmp_path):
     before = v.transform().m11()
     v.zoom(2.0)
     assert v.transform().m11() > before
+
+
+def _editor(w, row, col):
+    idx = w.model.index(row, col)
+    w.table.setCurrentIndex(idx)
+    qapp = Qw.QApplication.instance()
+    for _ in range(5):
+        qapp.processEvents()
+    ed = w.table.indexWidget(idx)
+    assert ed is not None, "editor should open as soon as a cell becomes current"
+    return ed
+
+
+def test_keyboard_flow(qapp, tmp_path):
+    from PySide6.QtTest import QTest
+
+    from mangascript.model import COLUMN_KEYS
+
+    a = tmp_path / "001.png"
+    make_image(a)
+    w = MainWindow(data_dir=tmp_path / "data")
+    w.project.shorthands = "S: Satoko\n4-koma title: x"
+    w.project.pages = [Page(str(a), [Line(text="一"), Line(text="二"), Line(text="三")])]
+    w.refresh_all()
+    w.show()
+    tcol = COLUMN_KEYS.index("translation")
+    ccol = COLUMN_KEYS.index("character")
+
+    # Enter commits (text kept) and moves down in the same column
+    ed = _editor(w, 0, tcol)
+    ed.setPlainText("hello")
+    QTest.keyClick(ed, Qc.Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert w.project.pages[0].lines[0].translation == "hello"
+    assert w.table.currentIndex().row() == 1 and w.table.currentIndex().column() == tcol
+    assert w.table.indexWidget(w.table.currentIndex()) is not None
+
+    # Down arrow moves on without Enter
+    ed = w.table.indexWidget(w.table.currentIndex())
+    QTest.keyClick(ed, Qc.Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert w.table.currentIndex().row() == 2
+
+    # Symbol shortcut Alt+1 inserts the heart
+    ed = w.table.indexWidget(w.table.currentIndex())
+    ed.setPlainText("hi")
+    QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.AltModifier)
+    assert ed.toPlainText().endswith("♥")
+
+    # Speaker: one-letter code typed as is; "4" + Enter completes the long shorthand
+    ed = _editor(w, 1, ccol)
+    QTest.keyClicks(ed, "4")
+    QTest.keyClick(ed, Qc.Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert w.project.pages[0].lines[1].character == "4-koma title"
+    ed = _editor(w, 0, ccol)
+    QTest.keyClicks(ed, "s")
+    QTest.keyClick(ed, Qc.Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert w.project.pages[0].lines[0].character == "S"
+    w.dirty = False
+    w.close()
+
+
+def test_order_click_outside_applies(qapp, tmp_path):
+    a = tmp_path / "001.png"
+    make_image(a)
+    w = MainWindow(data_dir=tmp_path / "data")
+    w.project.pages = [Page(str(a), [Line(text="一", box=(10, 10, 100, 100)),
+                                     Line(text="二", box=(150, 10, 250, 100))])]
+    w.refresh_all()
+    w.a_order.setChecked(True)
+    w.toggle_order()
+    w.view.order_clicked.emit(1)
+    w.view.order_finish.emit()  # what a click on empty space emits
+    assert [ln.text for ln in w.project.pages[0].lines] == ["二", "一"]
+    assert not w.a_order.isChecked()
+    w.dirty = False
+    w.close()

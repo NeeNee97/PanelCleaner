@@ -86,15 +86,24 @@ class SettingsDialog(Qw.QDialog):
         form.addRow(bb)
 
 
+SHORTHAND_HELP = (
+    "One per line, e.g.  S: Kusagakure Satoko = Kunoichi\n"
+    "Text before the first ':' is what goes in the Speaker column. One-letter codes are just typed;\n"
+    "longer ones (e.g.  4-koma title: ...) are completed as you type, and Enter accepts.\n"
+    "These lines are written to the top of the exported sheet.")
+SYMBOL_HELP = (
+    "One per line:  key: text   e.g.  1: ♥\n"
+    "While editing a cell, Alt+key inserts the text at the cursor (Ctrl+digit works too).\n"
+    "Keys are single letters or digits. Alt+Up/Down is reserved for moving rows.")
+
+
 class ShorthandDialog(Qw.QDialog):
-    def __init__(self, text: str, font: Qg.QFont, parent=None):
+    def __init__(self, text: str, font: Qg.QFont, parent=None, title="Character shorthands",
+                 help_text: str = SHORTHAND_HELP):
         super().__init__(parent)
-        self.setWindowTitle("Character shorthands")
+        self.setWindowTitle(title)
         lay = Qw.QVBoxLayout(self)
-        lay.addWidget(Qw.QLabel(
-            "One per line, e.g.  S: Kusagakure Satoko = Kunoichi\n"
-            "Text before the first ':' becomes the autocomplete code in the Speaker column.\n"
-            "These lines are written to the top of the exported sheet."))
+        lay.addWidget(Qw.QLabel(help_text))
         self.edit = Qw.QPlainTextEdit(text)
         self.edit.setFont(font)
         lay.addWidget(self.edit)
@@ -127,7 +136,8 @@ class MainWindow(Qw.QMainWindow):
         self.model = LinesModel(self)
         self.model.before_change = self._push_undo
         self.model.changed = self._on_changed
-        self.table = ScriptTable(self.model, lambda: self.project.shorthand_keys())
+        self.table = ScriptTable(self.model, lambda: self.project.shorthand_keys(),
+                                 lambda: self.project.symbol_map())
         self.view = PageView()
         self.page_list = Qw.QListWidget()
         self.page_list.setMinimumWidth(110)
@@ -188,7 +198,7 @@ class MainWindow(Qw.QMainWindow):
         self.a_copy = self._act("Copy typeset text (this page)", self.copy_typeset, "Ctrl+Shift+C")
         self.a_undo = self._act("Undo", self.undo, "Ctrl+Z")
         self.a_redo = self._act("Redo", self.redo, "Ctrl+Y")
-        self.a_add = self._act("Add blank row", lambda: self.table.insert_blank(False), "Ctrl+Return",
+        self.a_add = self._act("Add blank row", lambda: self.table.insert_blank(False), "Ctrl+N",
                                "Insert an empty row below the selected one")
         self.a_del = self._act("Delete row(s)", self.delete_rows, None, "Delete the selected rows")
         self.a_draw = self._act("Draw box to OCR", self.toggle_draw, "Ctrl+B",
@@ -198,25 +208,26 @@ class MainWindow(Qw.QMainWindow):
         self.a_fit = self._act("Fit page", self.view.fit, "F")
         self.a_font = self._act("Text font…", self.choose_font)
         self.a_short = self._act("Character shorthands…", self.edit_shorthands)
+        self.a_symbols = self._act("Symbol shortcuts (Alt+key)…", self.edit_symbols)
         self.a_set = self._act("Project settings…", self.edit_settings)
         self.a_rerun = self._act("Re-run OCR on this page", self.rerun_page, None,
                                  "Replace this page's rows with a fresh OCR result")
         self.a_del_page = self._act("Remove this page", self.remove_page)
 
         m = self.menuBar()
-        f = m.addMenu("&File")
+        f = m.addMenu("File")
         for a in (self.a_open_imgs, self.a_open_dir, None, self.a_load, self.a_save, self.a_save_as, None,
                   self.a_xlsx, self.a_csv, self.a_copy):
             f.addSeparator() if a is None else f.addAction(a)
-        e = m.addMenu("&Edit")
+        e = m.addMenu("Edit")
         for a in (self.a_undo, self.a_redo, None, self.a_add, self.a_del, None, self.a_draw, self.a_order, None,
                   self.a_rerun, self.a_del_page):
             e.addSeparator() if a is None else e.addAction(a)
-        v = m.addMenu("&View")
+        v = m.addMenu("View")
         for a in (self.a_fit, self.a_font):
             v.addAction(a)
-        s = m.addMenu("&Project")
-        for a in (self.a_short, self.a_set):
+        s = m.addMenu("Project")
+        for a in (self.a_short, self.a_symbols, self.a_set):
             s.addAction(a)
 
         tb = self.addToolBar("Main")
@@ -546,7 +557,7 @@ class MainWindow(Qw.QMainWindow):
                 self.a_draw.setChecked(False)
             self._order_list = []
             self.view.set_mode(MODE_ORDER)
-            self.status.showMessage("Click bubbles in the order you want. Enter = apply, Backspace = undo last, Esc = cancel.")
+            self.status.showMessage("Click bubbles in the order you want. Enter or a click on empty space = apply, Backspace = undo last, Esc = cancel.")
         else:
             self.cancel_order()
 
@@ -585,6 +596,12 @@ class MainWindow(Qw.QMainWindow):
         dlg = ShorthandDialog(self.project.shorthands, self.text_font, self)
         if dlg.exec():
             self.project.shorthands = dlg.edit.toPlainText()
+            self.dirty = True
+
+    def edit_symbols(self) -> None:
+        dlg = ShorthandDialog(self.project.symbols, self.text_font, self, "Symbol shortcuts", SYMBOL_HELP)
+        if dlg.exec():
+            self.project.symbols = dlg.edit.toPlainText()
             self.dirty = True
 
     def edit_settings(self) -> None:
@@ -653,7 +670,7 @@ class MainWindow(Qw.QMainWindow):
                 self.dirty = False
             else:
                 tmp = Project(self.project.pages, self.project.shorthands, self.project.prefix,
-                              self.project.reading_order)
+                              self.project.reading_order, symbols=self.project.symbols)
                 tmp.save(self.data_dir / "autosave.msproj")
         except Exception:
             pass

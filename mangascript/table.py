@@ -188,51 +188,48 @@ class LinesModel(Qc.QAbstractTableModel):
         return False  # we did the move ourselves; Qt must not delete the source rows
 
 
-class SpeakerDelegate(Qw.QStyledItemDelegate):
-    """Speaker cell editor with autocomplete from the shorthand list."""
+class CellDelegate(Qw.QStyledItemDelegate):
+    """One editor for every column: a multi-line editor (Ctrl+Enter = newline), or a one-line editor for
+    Speaker/Font. All keyboard handling is routed to the table (Excel-like flow)."""
 
-    def __init__(self, keys: Callable[[], list[str]], parent=None):
-        super().__init__(parent)
-        self._keys = keys
-
-    def createEditor(self, parent, option, index):
-        ed = Qw.QLineEdit(parent)
-        comp = Qw.QCompleter(self._keys(), ed)
-        comp.setCaseSensitivity(Qc.Qt.CaseSensitivity.CaseInsensitive)
-        comp.setFilterMode(Qc.Qt.MatchFlag.MatchStartsWith)
-        ed.setCompleter(comp)
-        return ed
-
-
-class TextDelegate(Qw.QStyledItemDelegate):
-    """Multi-line-capable editor (Ctrl+Enter inserts a newline, Enter commits)."""
+    def __init__(self, table: "ScriptTable"):
+        super().__init__(table)
+        self.table = table
 
     def createEditor(self, parent, option, index):
+        key = COLUMN_KEYS[index.column()]
+        if key in ("character", "font"):
+            ed = Qw.QLineEdit(parent)
+            ed.setFrame(False)
+            if key == "character":
+                ed.textEdited.connect(lambda _t, e=ed: self.table.speaker_typed(e))
+            return ed
         ed = Qw.QPlainTextEdit(parent)
         ed.setFrameShape(Qw.QFrame.Shape.NoFrame)
-        ed.installEventFilter(self)
         return ed
 
     def setEditorData(self, editor, index):
-        editor.setPlainText(str(index.data(Qc.Qt.ItemDataRole.EditRole) or ""))
-        editor.moveCursor(Qg.QTextCursor.MoveOperation.End)
+        text = str(index.data(Qc.Qt.ItemDataRole.EditRole) or "")
+        hint = self.table.take_cursor_hint()
+        if isinstance(editor, Qw.QLineEdit):
+            editor.setText(text)
+            editor._prev_len = len(text)
+        else:
+            editor.setPlainText(text)
+        # place the caret after the editor has its final geometry
+        Qc.QTimer.singleShot(0, lambda e=editor, h=hint: self.table.place_cursor(e, h))
 
     def setModelData(self, editor, model, index):
-        model.setData(index, editor.toPlainText())
-
-    def eventFilter(self, obj, ev):
-        if ev.type() == Qc.QEvent.Type.KeyPress and isinstance(obj, Qw.QPlainTextEdit):
-            if ev.key() in (Qc.Qt.Key.Key_Return, Qc.Qt.Key.Key_Enter):
-                if ev.modifiers() & Qc.Qt.KeyboardModifier.ControlModifier:
-                    obj.insertPlainText("\n")
-                else:
-                    self.commitData.emit(obj)
-                    self.closeEditor.emit(obj, Qw.QAbstractItemDelegate.EndEditHint.NoHint)
-                return True
-        return super().eventFilter(obj, ev)
+        text = editor.text() if isinstance(editor, Qw.QLineEdit) else editor.toPlainText()
+        model.setData(index, text)
 
     def updateEditorGeometry(self, editor, option, index):
         editor.setGeometry(option.rect)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == Qc.QEvent.Type.KeyPress and self.table.handle_editor_key(obj, ev):
+            return True
+        return super().eventFilter(obj, ev)
 
 
 class ScriptTable(Qw.QTableView):
@@ -240,26 +237,32 @@ class ScriptTable(Qw.QTableView):
     delete_requested = Qc.Signal()
     add_requested = Qc.Signal()
 
-    def __init__(self, model: LinesModel, shorthand_keys: Callable[[], list[str]], parent=None):
+    def __init__(
+        self,
+        model: LinesModel,
+        shorthand_keys: Callable[[], list[str]],
+        symbol_map: Callable[[], dict[str, str]] = lambda: {},
+        parent=None,
+    ):
         super().__init__(parent)
         self.lines_model = model
+        self._shorthand_keys = shorthand_keys
+        self._symbol_map = symbol_map
+        self._hint = None  # ("click", QPoint) | "start" | "end" | None
         self.setModel(model)
         self.setSelectionBehavior(Qw.QAbstractItemView.SelectionBehavior.SelectItems)
-        self.setSelectionMode(Qw.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSelectionMode(Qw.QAbstractItemView.SelectionMode.SingleSelection)
         self.setWordWrap(True)
         self.setAlternatingRowColors(True)
-        self.setDragDropMode(Qw.QAbstractItemView.DragDropMode.InternalMove)
-        self.setDragEnabled(True)
-        self.setAcceptDrops(True)
-        self.setDropIndicatorShown(True)
-        self.setDefaultDropAction(Qc.Qt.DropAction.MoveAction)
+        self.setDragDropMode(Qw.QAbstractItemView.DragDropMode.NoDragDrop)
+        # One click starts typing in the cell; arrow keys move and start typing in the next one.
         self.setEditTriggers(
-            Qw.QAbstractItemView.EditTrigger.DoubleClicked
+            Qw.QAbstractItemView.EditTrigger.CurrentChanged
+            | Qw.QAbstractItemView.EditTrigger.SelectedClicked
             | Qw.QAbstractItemView.EditTrigger.EditKeyPressed
             | Qw.QAbstractItemView.EditTrigger.AnyKeyPressed
         )
-        self.setItemDelegate(TextDelegate(self))
-        self.setItemDelegateForColumn(COLUMN_KEYS.index("character"), SpeakerDelegate(shorthand_keys, self))
+        self.setItemDelegate(CellDelegate(self))
 
         h = self.horizontalHeader()
         h.setSectionsMovable(True)
@@ -269,19 +272,251 @@ class ScriptTable(Qw.QTableView):
         h.customContextMenuRequested.connect(self._header_menu)
         for i, (_k, _t, w) in enumerate(COLUMNS):
             self.setColumnWidth(i, w)
-        # Row height follows wrapped text; the user can also drag row borders.
-        self.verticalHeader().setSectionResizeMode(Qw.QHeaderView.ResizeMode.ResizeToContents)
-        self.horizontalHeader().sectionResized.connect(lambda *_: self.resizeRowsToContents())
+
+        # Rows: drag the row number (left header) to reorder.
+        vh = self.verticalHeader()
+        vh.setSectionsMovable(True)
+        vh.setToolTip("Drag a row number up or down to move the row")
+        vh.setSectionResizeMode(Qw.QHeaderView.ResizeMode.ResizeToContents)
+        vh.sectionMoved.connect(self._row_header_moved)
+        h.sectionResized.connect(lambda *_: self.resizeRowsToContents())
+        model.dataChanged.connect(lambda a, b, *_: [self.resizeRowToContents(r) for r in range(a.row(), b.row() + 1)])
 
         self.setContextMenuPolicy(Qc.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._row_menu)
+
+    # ------------------------------------------------------------------ caret placement
+    def take_cursor_hint(self):
+        return self._hint
+
+    def mousePressEvent(self, e: Qg.QMouseEvent) -> None:
+        self._hint = ("click", e.globalPosition().toPoint())
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e: Qg.QMouseEvent) -> None:
+        super().mouseReleaseEvent(e)
+        Qc.QTimer.singleShot(0, self._clear_hint)
+
+    def _clear_hint(self) -> None:
+        self._hint = None
+
+    def place_cursor(self, editor, hint) -> None:
+        """Caret where the user clicked (end of the text if the click was past it); else start/end."""
+        try:
+            if isinstance(editor, Qw.QLineEdit):
+                if isinstance(hint, tuple):
+                    pt = editor.mapFromGlobal(hint[1])
+                    width = editor.fontMetrics().horizontalAdvance(editor.text()) + 10
+                    if pt.x() > width or not editor.rect().contains(pt):
+                        editor.setCursorPosition(len(editor.text()))
+                    else:
+                        editor.setCursorPosition(editor.cursorPositionAt(pt))
+                elif hint == "start":
+                    editor.setCursorPosition(0)
+                else:
+                    editor.setCursorPosition(len(editor.text()))
+                editor.deselect()
+                return
+            cur = editor.textCursor()
+            if isinstance(hint, tuple):
+                pt = editor.viewport().mapFromGlobal(hint[1])
+                c = editor.cursorForPosition(pt)
+                rect = editor.cursorRect(c)
+                past_text = pt.y() > rect.bottom() + 2 or (pt.x() > rect.right() + 6 and
+                                                              (c.atBlockEnd() or c.atEnd()))
+                if past_text or not editor.viewport().rect().contains(pt):
+                    cur.movePosition(Qg.QTextCursor.MoveOperation.End)
+                else:
+                    cur = c
+            elif hint == "start":
+                cur.movePosition(Qg.QTextCursor.MoveOperation.Start)
+            else:
+                cur.movePosition(Qg.QTextCursor.MoveOperation.End)
+            editor.setTextCursor(cur)
+        except RuntimeError:
+            pass  # editor already closed
+
+    # ------------------------------------------------------------------ Speaker completion
+    def speaker_typed(self, ed: Qw.QLineEdit) -> None:
+        """Only multi-character shorthands are offered. If exactly one matches what was typed, it is filled
+        in (selected), so a single Enter accepts it; Backspace/Delete removes the suggestion."""
+        text = ed.text()
+        prev = getattr(ed, "_prev_len", 0)
+        ed._prev_len = len(text)
+        if len(text) <= prev or not text.strip() or ed.hasSelectedText():
+            Qw.QToolTip.hideText()
+            return
+        keys = self._shorthand_keys()
+        low = text.lower()
+        if any(k.lower() == low for k in keys):
+            Qw.QToolTip.hideText()
+            return
+        matches = [k for k in keys if len(k) > 1 and k.lower().startswith(low)]
+        if len(matches) == 1:
+            m = matches[0]
+            ed.setText(text + m[len(text):])
+            ed.setSelection(len(m), -(len(m) - len(text)))
+            ed._prev_len = len(m)
+            Qw.QToolTip.showText(ed.mapToGlobal(Qc.QPoint(0, ed.height())), m, ed)
+        elif matches:
+            Qw.QToolTip.showText(ed.mapToGlobal(Qc.QPoint(0, ed.height())), "   ·   ".join(matches), ed)
+        else:
+            Qw.QToolTip.hideText()
+
+    def _finalize_speaker(self, ed: Qw.QLineEdit) -> None:
+        """On Enter/Tab: normalise typed shorthand case, or complete a unique longer one."""
+        txt = ed.text().strip()
+        keys = self._shorthand_keys()
+        for k in keys:
+            if k.lower() == txt.lower():
+                ed.setText(k)
+                return
+        matches = [k for k in keys if len(k) > 1 and k.lower().startswith(txt.lower())]
+        if txt and len(matches) == 1:
+            ed.setText(matches[0])
+        else:
+            ed.setText(txt)
+
+    # ------------------------------------------------------------------ keyboard flow
+    def _editable_visual_cols(self) -> list[int]:
+        h = self.horizontalHeader()
+        cols = []
+        for v in range(h.count()):
+            logical = h.logicalIndex(v)
+            if not h.isSectionHidden(logical) and COLUMN_KEYS[logical] in EDITABLE_KEYS:
+                cols.append(logical)
+        return cols
+
+    def navigate(self, editor, dx: int, dy: int, wrap: bool = False) -> None:
+        idx = self.currentIndex()
+        if not idx.isValid():
+            return
+        self.commitData(editor)
+        self.closeEditor(editor, Qw.QAbstractItemDelegate.EndEditHint.NoHint)
+        row, col = idx.row(), idx.column()
+        new_row, new_col = row, col
+        hint = "end"
+        if dy:
+            new_row = row + dy
+        elif dx:
+            cols = self._editable_visual_cols()
+            if col in cols:
+                i = cols.index(col) + dx
+                if 0 <= i < len(cols):
+                    new_col = cols[i]
+                elif wrap and cols:
+                    new_col = cols[0] if dx > 0 else cols[-1]
+                    new_row = row + (1 if dx > 0 else -1)
+                else:
+                    new_col = col
+            hint = "start" if dx > 0 else "end"
+        if not (0 <= new_row < self.lines_model.rowCount()):
+            new_row = row
+        self._hint = hint
+        new = self.lines_model.index(new_row, new_col)
+        if new == idx:
+            self.edit(idx)
+        else:
+            self.setCurrentIndex(new)
+            if self.state() != Qw.QAbstractItemView.State.EditingState:
+                self.edit(new)
+
+    def handle_editor_key(self, editor, ev: Qg.QKeyEvent) -> bool:
+        key, mods = ev.key(), ev.modifiers()
+        alt = bool(mods & Qc.Qt.KeyboardModifier.AltModifier)
+        ctrl = bool(mods & Qc.Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qc.Qt.KeyboardModifier.ShiftModifier)
+        single = isinstance(editor, Qw.QLineEdit)
+        K = Qc.Qt.Key
+
+        # Alt+Up/Down moves the row
+        if alt and key in (K.Key_Up, K.Key_Down):
+            Qc.QTimer.singleShot(0, lambda d=(-1 if key == K.Key_Up else 1): self.move_selected(d))
+            return True
+
+        # Symbol shortcuts: Alt+<key> (or Ctrl+<digit>)
+        ch = None
+        if K.Key_0 <= key <= K.Key_9:
+            ch = chr(ord("0") + key - K.Key_0)
+        elif K.Key_A <= key <= K.Key_Z:
+            ch = chr(ord("a") + key - K.Key_A)
+        if ch and (alt or (ctrl and ch.isdigit())) and not (alt and ctrl and not ch.isdigit()):
+            sym = self._symbol_map().get(ch)
+            if sym:
+                editor.insert(sym) if single else editor.insertPlainText(sym)
+                return True
+
+        if key in (K.Key_Return, K.Key_Enter):
+            if not single and (ctrl or shift or alt):
+                editor.insertPlainText("\n")
+                return True
+            if single and editor is not None and self.currentIndex().column() == COLUMN_KEYS.index("character"):
+                self._finalize_speaker(editor)
+            self.navigate(editor, 0, 1)
+            return True
+        if key in (K.Key_Tab, K.Key_Backtab):
+            if single and self.currentIndex().column() == COLUMN_KEYS.index("character"):
+                self._finalize_speaker(editor)
+            self.navigate(editor, -1 if (key == K.Key_Backtab or shift) else 1, 0, wrap=True)
+            return True
+        if ctrl or alt or shift:
+            return False
+        if key in (K.Key_Up, K.Key_Down):
+            if not single:
+                c = editor.textCursor()
+                if not c.movePosition(Qg.QTextCursor.MoveOperation.Up if key == K.Key_Up
+                                      else Qg.QTextCursor.MoveOperation.Down):
+                    self.navigate(editor, 0, -1 if key == K.Key_Up else 1)
+                    return True
+                return False  # let the editor move inside its own lines
+            self.navigate(editor, 0, -1 if key == K.Key_Up else 1)
+            return True
+        if key == K.Key_Left:
+            at_start = (editor.cursorPosition() == 0 and not editor.hasSelectedText()) if single \
+                else (editor.textCursor().atStart() and not editor.textCursor().hasSelection())
+            if at_start:
+                self.navigate(editor, -1, 0)
+                return True
+        if key == K.Key_Right:
+            at_end = (editor.cursorPosition() == len(editor.text()) and not editor.hasSelectedText()) if single \
+                else (editor.textCursor().atEnd() and not editor.textCursor().hasSelection())
+            if at_end:
+                self.navigate(editor, 1, 0)
+                return True
+        return False
+
+    def keyPressEvent(self, e: Qg.QKeyEvent) -> None:
+        """Keys while no cell editor is open (e.g. right after clicking a box on the page)."""
+        K = Qc.Qt.Key
+        mods = e.modifiers()
+        if mods & Qc.Qt.KeyboardModifier.AltModifier and e.key() in (K.Key_Up, K.Key_Down):
+            self.move_selected(-1 if e.key() == K.Key_Up else 1)
+            return
+        idx = self.currentIndex()
+        if idx.isValid() and e.key() in (K.Key_Up, K.Key_Down, K.Key_Left, K.Key_Right) and \
+                not (mods & (Qc.Qt.KeyboardModifier.ControlModifier | Qc.Qt.KeyboardModifier.ShiftModifier)):
+            self._hint = "end"
+            dr = {K.Key_Up: -1, K.Key_Down: 1}.get(e.key(), 0)
+            dc = {K.Key_Left: -1, K.Key_Right: 1}.get(e.key(), 0)
+            row = max(0, min(self.lines_model.rowCount() - 1, idx.row() + dr))
+            col = idx.column()
+            if dc:
+                cols = self._editable_visual_cols()
+                if col in cols and 0 <= cols.index(col) + dc < len(cols):
+                    col = cols[cols.index(col) + dc]
+            self.setCurrentIndex(self.lines_model.index(row, col))
+            return
+        if e.key() == Qc.Qt.Key.Key_Insert:
+            self.insert_blank(above=False)
+            return
+        super().keyPressEvent(e)
 
     def currentChanged(self, current, previous):
         super().currentChanged(current, previous)
         if current.isValid():
             self.row_activated.emit(current.row())
 
-    # -- appearance
+    # ------------------------------------------------------------------ appearance
     def set_text_font(self, font: Qg.QFont) -> None:
         self.setFont(font)
         self.horizontalHeader().setFont(Qg.QFont(font.family(), max(8, font.pointSize() - 1)))
@@ -314,9 +549,21 @@ class ScriptTable(Qw.QTableView):
             elif visible > 1:
                 h.setSectionHidden(logical, True)
 
-    # -- row operations
+    # ------------------------------------------------------------------ rows
+    def _row_header_moved(self, logical: int, old_visual: int, new_visual: int) -> None:
+        vh = self.verticalHeader()
+        vh.blockSignals(True)
+        vh.moveSection(new_visual, old_visual)  # undo the visual move; the model does the real one
+        vh.blockSignals(False)
+        col = max(self.currentIndex().column(), 0)
+        new = self.lines_model.move_row(old_visual, new_visual)
+        self.setCurrentIndex(self.lines_model.index(new, col))
+
     def selected_rows(self) -> list[int]:
-        return sorted({i.row() for i in self.selectionModel().selectedIndexes()})
+        rows = sorted({i.row() for i in self.selectionModel().selectedIndexes()})
+        if not rows and self.currentIndex().isValid():
+            rows = [self.currentIndex().row()]
+        return rows
 
     def _row_menu(self, pos) -> None:
         menu = Qw.QMenu(self)
@@ -326,7 +573,7 @@ class ScriptTable(Qw.QTableView):
         menu.addAction("Move up (Alt+↑)", lambda: self.move_selected(-1))
         menu.addAction("Move down (Alt+↓)", lambda: self.move_selected(1))
         menu.addSeparator()
-        menu.addAction("Delete row(s) (Del on row header)", self.delete_requested.emit)
+        menu.addAction("Delete this row", self.delete_requested.emit)
         menu.exec(self.viewport().mapToGlobal(pos))
 
     def insert_blank(self, above: bool = False) -> None:
@@ -337,34 +584,16 @@ class ScriptTable(Qw.QTableView):
             at = self.lines_model.rowCount()
         new = self.lines_model.insert_line(at)
         if new >= 0:
+            self._hint = "end"
             self.setCurrentIndex(self.lines_model.index(new, COLUMN_KEYS.index("text")))
-            self.edit(self.currentIndex())
+            if self.state() != Qw.QAbstractItemView.State.EditingState:
+                self.edit(self.currentIndex())
 
     def move_selected(self, delta: int) -> None:
         rows = self.selected_rows()
         if len(rows) != 1:
             return
-        col = self.currentIndex().column()
+        col = max(self.currentIndex().column(), 0)
         new = self.lines_model.move_row(rows[0], rows[0] + delta)
-        self.setCurrentIndex(self.lines_model.index(new, max(col, 0)))
-
-    def keyPressEvent(self, e: Qg.QKeyEvent) -> None:
-        mods = e.modifiers()
-        if mods & Qc.Qt.KeyboardModifier.AltModifier:
-            if e.key() == Qc.Qt.Key.Key_Up:
-                self.move_selected(-1)
-                return
-            if e.key() == Qc.Qt.Key.Key_Down:
-                self.move_selected(1)
-                return
-        if e.key() == Qc.Qt.Key.Key_Delete and not self.state() == Qw.QAbstractItemView.State.EditingState:
-            idx = self.selectionModel().selectedIndexes()
-            # Del clears the selected cells' text; whole rows are deleted via the context menu / toolbar.
-            if idx and all(COLUMN_KEYS[i.column()] in EDITABLE_KEYS for i in idx):
-                for i in idx:
-                    self.lines_model.setData(i, "")
-                return
-        if e.key() == Qc.Qt.Key.Key_Insert:
-            self.insert_blank(above=False)
-            return
-        super().keyPressEvent(e)
+        self._hint = "end"
+        self.setCurrentIndex(self.lines_model.index(new, col))

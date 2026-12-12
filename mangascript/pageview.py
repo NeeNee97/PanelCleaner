@@ -72,7 +72,7 @@ class PageView(Qw.QGraphicsView):
         self._pixmap_item = self._scene.addPixmap(pm)
         self._pixmap_item.setTransformationMode(Qc.Qt.TransformationMode.SmoothTransformation)
         self._image_size = (pm.width(), pm.height())
-        self._scene.setSceneRect(Qc.QRectF(0, 0, pm.width(), pm.height()))
+        self._scene.setSceneRect(Qc.QRectF(-30, -60, pm.width() + 60, pm.height() + 90))
         self.resetTransform()
         self._fit_mode = True
         Qc.QTimer.singleShot(0, self.fit)
@@ -128,20 +128,32 @@ class PageView(Qw.QGraphicsView):
             text = str(self._marks[i]) if marked else (
                 str(self._numbers[i]) if i < len(self._numbers) else str(i + 1)
             )
-            label = Qw.QGraphicsSimpleTextItem(text)
-            f = Qg.QFont()
-            f.setBold(True)
-            f.setPointSize(16 if marked else 12)
-            label.setFont(f)
-            label.setBrush(Qg.QBrush(Qg.QColor(255, 255, 255)))
-            outline = Qg.QPen(Qg.QColor(0, 0, 0))
-            outline.setWidth(2)
-            label.setPen(outline)
-            label.setFlag(Qw.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-            label.setPos(x1, y1)
-            label.setZValue(10)
-            self._scene.addItem(label)
-            self._overlay.append(label)
+            # Number tag sitting OUTSIDE the box (above its top-left corner), bold on a solid background.
+            tf = Qg.QFont()
+            tf.setBold(True)
+            tf.setPointSize(13 if marked else 11)
+            tag = Qw.QGraphicsSimpleTextItem(text)
+            tag.setFont(tf)
+            if marked:
+                bg, fg = Qg.QColor(40, 120, 255), Qg.QColor(255, 255, 255)
+            elif selected:
+                bg, fg = Qg.QColor(255, 150, 0), Qg.QColor(0, 0, 0)
+            else:
+                bg, fg = Qg.QColor(255, 255, 255, 235), Qg.QColor(0, 0, 0)
+            tag.setBrush(Qg.QBrush(fg))
+            tag.setPen(Qg.QPen(Qc.Qt.PenStyle.NoPen))
+            br = tag.boundingRect()
+            plate = Qw.QGraphicsRectItem(0, 0, br.width() + 8, br.height() + 2)
+            plate.setBrush(Qg.QBrush(bg))
+            plate.setPen(Qg.QPen(Qg.QColor(0, 0, 0, 120)))
+            tag.setParentItem(plate)
+            tag.setPos(4, 1)
+            plate.setFlag(Qw.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            plate.setPos(x1, y1)
+            plate.setTransform(Qg.QTransform().translate(0, -(br.height() + 3)))
+            plate.setZValue(10)
+            self._scene.addItem(plate)
+            self._overlay.append(plate)
 
     def _box_at(self, p: Qc.QPointF) -> int:
         best, best_area = -1, None
@@ -178,7 +190,7 @@ class PageView(Qw.QGraphicsView):
         if self._pixmap_item is None:
             return
         self._fit_mode = True
-        self.fitInView(self._pixmap_item, Qc.Qt.AspectRatioMode.KeepAspectRatio)
+        self.fitInView(self._scene.sceneRect(), Qc.Qt.AspectRatioMode.KeepAspectRatio)
 
     def actual_size(self) -> None:
         self._fit_mode = False
@@ -260,6 +272,8 @@ class PageView(Qw.QGraphicsView):
                         self.order_clicked.emit(idx)
                     else:
                         self.box_clicked.emit(idx)
+                elif self._mode == MODE_ORDER:
+                    self.order_finish.emit()  # click on empty space = apply
             e.accept()
             return
         if self._draw_item is not None:

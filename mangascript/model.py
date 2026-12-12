@@ -11,6 +11,7 @@ from typing import Optional
 
 PROJECT_VERSION = 1
 DEFAULT_PREFIX = "-"
+DEFAULT_SYMBOLS = "1: ♥\n2: ♡\n3: ★\n4: ☆\n5: ♪\n6: ～\n7: ！？"
 
 # Columns of the editor table, in their default order. (key, header, default width in px)
 COLUMNS = [
@@ -80,6 +81,7 @@ class Project:
     prefix: str = DEFAULT_PREFIX  # typeset text = prefix + font + translation
     reading_order: str = "manga"  # "manga" (right to left), "comic" or "auto"
     path: Optional[str] = None  # where the project file lives
+    symbols: str = DEFAULT_SYMBOLS  # one per line, "1: ♥" -> Alt+1 inserts ♥
 
     # ---- numbering ----
     def global_start_numbers(self) -> list[int]:
@@ -101,6 +103,18 @@ class Project:
                 keys.append(key)
         return keys
 
+    def symbol_map(self) -> dict[str, str]:
+        """{key (lowercase, one character): text to insert} from the symbols list."""
+        out: dict[str, str] = {}
+        for raw in self.symbols.splitlines():
+            if ":" not in raw:
+                continue
+            key, val = raw.split(":", 1)
+            key, val = key.strip().lower(), val.strip()
+            if len(key) == 1 and val:
+                out[key] = val
+        return out
+
     # ---- file io ----
     def to_json(self, base_dir: Optional[Path] = None) -> dict:
         def rel(p: str) -> str:
@@ -116,6 +130,7 @@ class Project:
             "shorthands": self.shorthands,
             "prefix": self.prefix,
             "reading_order": self.reading_order,
+            "symbols": self.symbols,
             "pages": [
                 {"path": rel(p.path), "abs_path": p.path, "lines": [ln.to_json() for ln in p.lines]}
                 for p in self.pages
@@ -141,6 +156,7 @@ class Project:
             shorthands=str(data.get("shorthands", "")),
             prefix=str(data.get("prefix", DEFAULT_PREFIX)),
             reading_order=str(data.get("reading_order", "manga")),
+            symbols=str(data.get("symbols", DEFAULT_SYMBOLS)),
             path=str(path),
         )
         for pd in data.get("pages", []):

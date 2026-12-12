@@ -82,5 +82,12 @@ jobs:
         run: Compress-Archive -Path dist/MangaScript -DestinationPath MangaScript-windows.zip -CompressionLevel Fastest
       - uses: actions/upload-artifact@v4
         with:
-          name: MangaScript-windows
+          name: MangaScript-windows-FULL
           path: MangaScript-windows.zip
+      - name: Small update (exe only)
+        shell: pwsh
+        run: Compress-Archive -Path dist/MangaScript/MangaScript.exe -DestinationPath MangaScript-exe-only.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MangaScript-UPDATE-exe-only
+          path: MangaScript-exe-only.zip
