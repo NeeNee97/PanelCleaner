@@ -64,7 +64,8 @@ jobs:
         run: |
           mkdir -p dist/MangaScript/data
           cp -r appdata/models dist/MangaScript/data/models
-          cp -r appdata/hf_home dist/MangaScript/data/hf_home
+          cp -rL appdata/hf_home dist/MangaScript/data/hf_home
+          rm -rf dist/MangaScript/data/hf_home/hub/models--*/blobs/*
           printf "Double-click MangaScript.exe. Everything (models, settings cache) lives inside this folder.\r\n" > dist/MangaScript/README.txt
       - name: Zip
         shell: pwsh
