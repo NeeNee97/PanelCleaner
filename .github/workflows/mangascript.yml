@@ -61,7 +61,7 @@ jobs:
             --copy-metadata tokenizers --copy-metadata tqdm --copy-metadata torch --copy-metadata manga_ocr \
             --collect-data kernels --copy-metadata kernels --copy-metadata transformers --copy-metadata torchvision --collect-data torch --collect-binaries torchvision --collect-data torchvision --collect-data unidic_lite --hidden-import=scipy.signal \
             --hidden-import=mangascript.app --hidden-import=openpyxl \
-            --add-data "$MO/assets/example.jpg;assets/" --collect-datas pcleaner
+            --add-data "$MO/assets/example.jpg;manga_ocr/assets/" --collect-datas pcleaner
       - name: Bundle models
         shell: bash
         run: |

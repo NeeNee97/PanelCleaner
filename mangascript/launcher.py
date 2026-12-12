@@ -35,6 +35,9 @@ def _selftest() -> int:
         import pcleaner.ocr.ocr  # noqa: F401
         from pcleaner.comic_text_detector.inference import TextDetector  # noqa: F401
         import mangascript.app  # noqa: F401
+        from pcleaner.ocr.ocr_mangaocr import MangaOcr
+
+        MangaOcr().initialize_model()  # loads the bundled model and runs its warm-up image
 
         out.write_text(f"OK torch {torch.__version__} torchvision {torchvision.__version__}\n")
         return 0
