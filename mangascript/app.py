@@ -434,9 +434,34 @@ class MainWindow(Qw.QMainWindow):
     def _ocr_failed(self, err: str) -> None:
         self._end_worker()
         if err:
-            Qw.QMessageBox.critical(self, "OCR failed", err[-3000:])
+            self.show_error("OCR failed", err)
         else:
             self.status.showMessage("OCR cancelled.", 5000)
+
+    def show_error(self, title: str, text: str) -> None:
+        import logging
+
+        logging.error("%s\n%s", title, text)
+        d = Qw.QDialog(self)
+        d.setWindowTitle(title)
+        lay = Qw.QVBoxLayout(d)
+        lay.addWidget(Qw.QLabel(f"{title}. The details below can be copied; they are also saved in "
+                                f"{self.data_dir / 'mangascript.log'}"))
+        box = Qw.QPlainTextEdit(text)
+        box.setReadOnly(True)
+        box.setFont(Qg.QFont("Consolas", 9))
+        lay.addWidget(box)
+        row = Qw.QHBoxLayout()
+        cp = Qw.QPushButton("Copy all")
+        cp.clicked.connect(lambda: Qw.QApplication.clipboard().setText(text))
+        ok = Qw.QPushButton("Close")
+        ok.clicked.connect(d.accept)
+        row.addStretch()
+        row.addWidget(cp)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        d.resize(900, 520)
+        d.exec()
 
     def _ocr_done(self, results: dict) -> None:
         self._end_worker()

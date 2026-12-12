@@ -20,9 +20,43 @@ def _setup_env() -> None:
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 
+def _selftest() -> int:
+    """Import everything the OCR needs and run a tiny torchvision op. Writes data/selftest.txt."""
+    import traceback
+
+    out = Path(os.environ["MANGASCRIPT_HOME"]) / "selftest.txt"
+    try:
+        import torch
+        import torchvision
+
+        boxes = torch.tensor([[0.0, 0, 10, 10], [1, 1, 11, 11]])
+        torchvision.ops.nms(boxes, torch.tensor([0.9, 0.8]), 0.5)
+        import pcleaner.preprocessor  # noqa: F401  (pulls in manga_ocr + transformers)
+        import pcleaner.ocr.ocr  # noqa: F401
+        from pcleaner.comic_text_detector.inference import TextDetector  # noqa: F401
+        import mangascript.app  # noqa: F401
+
+        out.write_text(f"OK torch {torch.__version__} torchvision {torchvision.__version__}\n")
+        return 0
+    except BaseException:
+        out.write_text("FAILED\n" + traceback.format_exc())
+        return 1
+
+
 def run() -> int:
     multiprocessing.freeze_support()
     _setup_env()
+    if "--selftest" in sys.argv:
+        return _selftest()
+    import logging
+
+    log = Path(os.environ["MANGASCRIPT_HOME"]) / "mangascript.log"
+    logging.basicConfig(filename=str(log), level=logging.INFO, filemode="w",
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if sys.stdout is None:  # windowed exe: keep print() from crashing
+        sys.stdout = open(log, "a", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
     from mangascript.app import main
 
     return main()

@@ -36,10 +36,13 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           grep -v -i -E "^(torch|torchvision|dbus-python|simple_lama_inpainting|pytesseract)" requirements.txt > req_ms.txt
           pip install -r req_ms.txt openpyxl pyinstaller pytesseract
-          pip install -e . --no-deps || true
+          # torch and torchvision LAST and as a matching pair (a mismatch breaks torchvision::nms)
+          pip install --force-reinstall --no-deps torch==2.12.0+cpu torchvision==0.27.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-deps "numpy<3" filelock sympy networkx jinja2 fsspec typing_extensions || true
+          pip check || true
+          python -c "import torch,torchvision;print(torch.__version__,torchvision.__version__);torchvision.ops.nms(torch.tensor([[0.,0,10,10],[1,1,11,11]]),torch.tensor([.9,.8]),.5);print('nms ok')"
       - name: Download models into the app folder
         shell: bash
         run: |
@@ -56,7 +59,7 @@ jobs:
             --copy-metadata filelock --copy-metadata huggingface-hub --copy-metadata numpy --copy-metadata packaging \
             --copy-metadata pyyaml --copy-metadata regex --copy-metadata requests --copy-metadata safetensors \
             --copy-metadata tokenizers --copy-metadata tqdm --copy-metadata torch --copy-metadata manga_ocr \
-            --collect-data torch --collect-data unidic_lite --hidden-import=scipy.signal \
+            --collect-data torch --collect-binaries torchvision --collect-data torchvision --collect-data unidic_lite --hidden-import=scipy.signal \
             --hidden-import=mangascript.app --hidden-import=openpyxl \
             --add-data "$MO/assets/example.jpg;assets/" --collect-datas pcleaner
       - name: Bundle models
@@ -67,6 +70,13 @@ jobs:
           cp -rL appdata/hf_home dist/MangaScript/data/hf_home
           rm -rf dist/MangaScript/data/hf_home/hub/models--*/blobs/*
           printf "Double-click MangaScript.exe. Everything (models, settings cache) lives inside this folder.\r\n" > dist/MangaScript/README.txt
+      - name: Self-test the built program (imports + torchvision op)
+        shell: bash
+        run: |
+          ./dist/MangaScript/MangaScript.exe --selftest || true
+          cat dist/MangaScript/data/selftest.txt
+          grep -q "^OK" dist/MangaScript/data/selftest.txt
+          rm -f dist/MangaScript/data/selftest.txt
       - name: Zip
         shell: pwsh
         run: Compress-Archive -Path dist/MangaScript -DestinationPath MangaScript-windows.zip -CompressionLevel Fastest
