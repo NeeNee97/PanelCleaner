@@ -135,6 +135,7 @@ def test_keyboard_flow(qapp, tmp_path):
     # Symbol shortcut Alt+1 inserts the heart
     ed = w.table.indexWidget(w.table.currentIndex())
     ed.setPlainText("hi")
+    ed.moveCursor(Qg.QTextCursor.MoveOperation.End)
     QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.AltModifier)
     assert ed.toPlainText().endswith("♥")
 
