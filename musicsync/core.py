@@ -52,14 +52,55 @@ class Settings:
 class Rule:
     name: str = ""  # series name used on the devices
     group: str = ""  # pendrive folder: A..Z, #, !Current Season ...
-    car: bool = False
+    car: bool = False  # whole series goes to the car ...
     phone: bool = False
+    # ... except/plus these individual folders/files: {path inside the series (posix): True/False}
+    car_over: dict = field(default_factory=dict)
+    phone_over: dict = field(default_factory=dict)
+
+    def over(self, device: str) -> dict:
+        return self.car_over if device == "Car" else self.phone_over
+
+    def ticked(self, device: str) -> bool:
+        return self.car if device == "Car" else self.phone
+
+    def any_wanted(self, device: str) -> bool:
+        """True if something at all goes to this device (series ticked, or single files ticked)."""
+        return self.ticked(device) or any(self.over(device).values())
+
+
+def normalize_group(text: str) -> str:
+    t = text.strip()
+    if t == "!":
+        return "!Current Season"
+    if len(t) == 1 and t.isascii() and t.isalpha():
+        return t.upper()
+    return t
+
+
+def rel_key(series: "Series", src: Path) -> str:
+    return src.relative_to(series.path).as_posix() if series.path else src.name
+
+
+def file_wanted(rule: Rule, device: str, series: "Series", src: Path) -> bool:
+    """Per-file decision: the nearest override (file, then enclosing folders) wins, else the series tick."""
+    over = rule.over(device)
+    if over:
+        key = rel_key(series, src)
+        while True:
+            if key in over:
+                return bool(over[key])
+            if "/" not in key:
+                break
+            key = key.rsplit("/", 1)[0]
+    return rule.ticked(device)
 
 
 def load_rules(path: Path) -> dict[str, Rule]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: Rule(**v) for k, v in raw.items()}
+        names = set(Rule.__dataclass_fields__)
+        return {k: Rule(**{a: b for a, b in v.items() if a in names}) for k, v in raw.items()}
     except Exception:
         return {}
 
@@ -100,6 +141,8 @@ class Series:
     key: str  # folder name (or "(loose) <tag>")
     path: Optional[Path]  # None for loose-file groups
     files: list[Path] = field(default_factory=list)
+    mtime: float = 0.0  # newest file modification time
+    ctime: float = 0.0  # folder creation time (Windows) / change time
 
 
 def _audio_files(folder: Path, exts: set[str]) -> list[Path]:
@@ -123,6 +166,20 @@ def read_tag(path: Path, tag: str) -> str:
     return ""
 
 
+def _times(files: list[Path], folder: Optional[Path]) -> tuple[float, float]:
+    m = 0.0
+    for f in files:
+        try:
+            m = max(m, f.stat().st_mtime)
+        except OSError:
+            pass
+    try:
+        c = (folder or files[0]).stat().st_ctime
+    except (OSError, IndexError):
+        c = m
+    return m, c
+
+
 def scan_library(root: Path, settings: Settings) -> list[Series]:
     exts = settings.exts()
     out: list[Series] = []
@@ -131,12 +188,14 @@ def scan_library(root: Path, settings: Settings) -> list[Series]:
         if entry.is_dir():
             files = _audio_files(entry, exts)
             if files:
-                out.append(Series(entry.name, entry, files))
+                m, c = _times(files, entry)
+                out.append(Series(entry.name, entry, files, m, c))
         elif entry.suffix.lower() in exts:
             val = read_tag(entry, settings.loose_tag) or "(no tag)"
             loose.setdefault(val, []).append(entry)
     for val, files in sorted(loose.items()):
-        out.append(Series(f"(loose) {val}", None, files))
+        m, c = _times(files, None)
+        out.append(Series(f"(loose) {val}", None, files, m, c))
     return out
 
 
@@ -296,8 +355,8 @@ def make_plan(
     jobs: list[Job] = []
     present = {"Car": 0, "Phone": 0}
     for series, rule in rows:
-        for dev_name, wanted in (("Car", rule.car), ("Phone", rule.phone)):
-            if not wanted or dev_name not in devices:
+        for dev_name in ("Car", "Phone"):
+            if not rule.any_wanted(dev_name) or dev_name not in devices:
                 continue
             if should_cancel():
                 return jobs, present
@@ -305,6 +364,8 @@ def make_plan(
             seen: set[PurePosixPath] = set()
             cache: dict[PurePosixPath, set[str]] = {}
             for src in series.files:
+                if not file_wanted(rule, dev_name, series, src):
+                    continue
                 rel, conv = dest_rel(rule.name, rule.group if dev_name == "Car" else None, series, src)
                 if rel in seen:
                     log(f"skipped (same target name already used): {src.name}")

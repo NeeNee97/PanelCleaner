@@ -89,3 +89,30 @@ def test_v0_and_no_art_flags():
     cmd = core.ffmpeg_cmd("ffmpeg", Path("a.flac"), Path("o.mp3"), s)
     assert "-q:a" in cmd and "0" in cmd and "-vn" in cmd
     assert "320k" in core.ffmpeg_cmd("ffmpeg", Path("a.flac"), Path("o.mp3"), Settings())
+
+
+def test_per_file_overrides(tmp_path):
+    root = tmp_path / "lib"
+    for n in ("a.mp3", "sub/b.mp3", "sub/c.mp3"):
+        (root / "S" / n).parent.mkdir(parents=True, exist_ok=True)
+        (root / "S" / n).write_bytes(b"x")
+    s = scan_library(root, Settings())[0]
+    dev = {"Car": Pendrive(str(tmp_path / "E"))}
+
+    def planned(rule):
+        return sorted(j.rel.name for j in make_plan([(s, rule)], dev)[0])
+
+    # whole series, but not the folder "sub" and then c.mp3 back in
+    assert planned(Rule(name="S", group="S", car=True)) == ["a.mp3", "b.mp3", "c.mp3"]
+    assert planned(Rule(name="S", group="S", car=True, car_over={"sub": False})) == ["a.mp3"]
+    assert planned(Rule(name="S", group="S", car=True, car_over={"sub": False, "sub/c.mp3": True})) == ["a.mp3", "c.mp3"]
+    # series not ticked, only one file picked
+    assert planned(Rule(name="S", group="S", car_over={"sub/b.mp3": True})) == ["b.mp3"]
+    assert Rule(car_over={"x": True}).any_wanted("Car") and not Rule(car_over={"x": False}).any_wanted("Car")
+
+
+def test_group_shorthand():
+    assert core.normalize_group("!") == "!Current Season"
+    assert core.normalize_group(" y ") == "Y"
+    assert core.normalize_group("#") == "#"
+    assert core.normalize_group("!Current Season") == "!Current Season"

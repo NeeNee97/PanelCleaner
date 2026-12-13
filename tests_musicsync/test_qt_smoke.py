@@ -6,7 +6,9 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6 import QtCore as Qc, QtWidgets as Qw
 
-from musicsync.app import COL_CAR, COL_GROUP, COL_NAME, MainWindow
+from musicsync.app import COL_CAR, COL_GROUP, COL_MOD, COL_NAME, COL_PHONE, COL_STATUS, MainWindow
+
+CHECK = Qc.Qt.CheckState
 
 
 @pytest.fixture(scope="module")
@@ -23,38 +25,87 @@ def wait_idle(w, qapp):
     qapp.processEvents()
 
 
-def test_scan_rules_persist(qapp, tmp_path):
+def tops(w):
+    return {w.table.topLevelItem(i).text(0): w.table.topLevelItem(i) for i in range(w.table.topLevelItemCount())}
+
+
+def make_lib(tmp_path):
     lib = tmp_path / "lib"
-    (lib / "Yuru Yuri").mkdir(parents=True)
+    (lib / "Yuru Yuri" / "S2").mkdir(parents=True)
     (lib / "Yuru Yuri" / "01.mp3").write_bytes(b"x")
+    (lib / "Yuru Yuri" / "S2" / "02.mp3").write_bytes(b"x")
+    (lib / "Yuru Yuri" / "S2" / "03.mp3").write_bytes(b"x")
     (lib / "ゆるゆり").mkdir()
     (lib / "ゆるゆり" / "01.flac").write_bytes(b"x")
+    return lib
+
+
+def test_scan_rules_persist(qapp, tmp_path):
+    lib = make_lib(tmp_path)
     home = tmp_path / "home"
     w = MainWindow(home=home)
     w.settings.root = str(lib)
     w.rescan()
     wait_idle(w, qapp)
-    assert w.table.rowCount() == 2
-    names = {w.table.item(i, 0).text(): i for i in range(2)}
-    i = names["Yuru Yuri"]
-    assert w.table.item(i, COL_GROUP).text() == "Y"
-    assert "NEW" in w.table.item(i, 6).text()
-    w.table.item(i, COL_CAR).setCheckState(Qc.Qt.CheckState.Checked)
-    j = names["ゆるゆり"]
-    assert w.table.item(j, COL_GROUP).text() == ""  # Japanese: cannot guess a letter
-    w.table.item(j, COL_CAR).setCheckState(Qc.Qt.CheckState.Checked)
-    assert "Needs" in w.table.item(j, 6).text()
-    w.table.item(j, COL_GROUP).setText("Y")
-    w.table.item(j, COL_NAME).setText("Yuru Yuri Japanese")
+    t = tops(w)
+    assert set(t) == {"Yuru Yuri", "ゆるゆり"}
+    yy = t["Yuru Yuri"]
+    assert yy.text(COL_GROUP) == "Y" and "NEW" in yy.text(COL_STATUS)
+    yy.setCheckState(COL_CAR, CHECK.Checked)
+    jp = t["ゆるゆり"]
+    assert jp.text(COL_GROUP) == ""
+    jp.setCheckState(COL_CAR, CHECK.Checked)
+    assert "Needs" in jp.text(COL_STATUS)
+    jp.setText(COL_GROUP, "!")  # shorthand
+    assert jp.text(COL_GROUP) == "!Current Season"
+    jp.setText(COL_NAME, "Yuru Yuri Japanese")
     w.close()
 
     w2 = MainWindow(home=home)
     w2.settings.root = str(lib)
     w2.rescan()
     wait_idle(w2, qapp)
-    names = {w2.table.item(i, 0).text(): i for i in range(2)}
-    k = names["ゆるゆり"]
-    assert w2.table.item(k, COL_NAME).text() == "Yuru Yuri Japanese"
-    assert w2.table.item(k, COL_CAR).checkState() == Qc.Qt.CheckState.Checked
-    assert w2.table.item(k, 6).text() == ""
+    jp2 = tops(w2)["ゆるゆり"]
+    assert jp2.text(COL_NAME) == "Yuru Yuri Japanese" and jp2.text(COL_GROUP) == "!Current Season"
+    assert jp2.checkState(COL_CAR) == CHECK.Checked and jp2.text(COL_STATUS) == ""
     w2.close()
+
+
+def test_open_folder_and_pick_single_files(qapp, tmp_path):
+    lib = make_lib(tmp_path)
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    yy = tops(w)["Yuru Yuri"]
+    yy.setExpanded(True)
+    qapp.processEvents()
+    kids = {yy.child(i).text(0): yy.child(i) for i in range(yy.childCount())}
+    assert "📁 S2" in kids and "01.mp3" in kids
+    # tick only the single file 01.mp3 for the phone: series row becomes partial
+    kids["01.mp3"].setCheckState(COL_PHONE, CHECK.Checked)
+    assert yy.checkState(COL_PHONE) == CHECK.PartiallyChecked
+    rule = w.rows[0].rule if w.rows[0].series.key == "Yuru Yuri" else w.rows[1].rule
+    assert rule.phone_over == {"01.mp3": True} and not rule.phone
+    # tick the whole series for car, then untick the S2 folder
+    yy.setCheckState(COL_CAR, CHECK.Checked)
+    kids["📁 S2"].setCheckState(COL_CAR, CHECK.Unchecked)
+    assert rule.car and rule.car_over == {"S2": False}
+    assert yy.checkState(COL_CAR) == CHECK.PartiallyChecked
+    assert "picked" in yy.text(COL_STATUS)
+    w.close()
+
+
+def test_sort_by_date(qapp, tmp_path):
+    lib = make_lib(tmp_path)
+    old = lib / "ゆるゆり" / "01.flac"
+    os.utime(old, (1_000_000_000, 1_000_000_000))
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    w.table.sortByColumn(COL_MOD, Qc.Qt.SortOrder.DescendingOrder)
+    assert w.table.topLevelItem(0).text(0) == "Yuru Yuri"
+    w.table.sortByColumn(COL_MOD, Qc.Qt.SortOrder.AscendingOrder)
+    assert w.table.topLevelItem(0).text(0) == "ゆるゆり"
+    w.close()

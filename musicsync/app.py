@@ -17,8 +17,36 @@ from . import __version__
 from . import core
 from .core import AdbPhone, Pendrive, Rule, Series, Settings
 
-COL_FOLDER, COL_NAME, COL_GROUP, COL_CAR, COL_PHONE, COL_FILES, COL_STATUS = range(7)
-HEADERS = ["Folder in library", "Series name (on devices)", "Car folder", "Car", "Phone", "Files", "Status"]
+COL_FOLDER, COL_NAME, COL_GROUP, COL_CAR, COL_PHONE, COL_FILES, COL_MOD, COL_CREATED, COL_STATUS = range(9)
+HEADERS = ["Folder in library", "Series name (on devices)", "Car folder", "Car", "Phone", "Files",
+           "Modified", "Created", "Status"]
+SORT_ROLE = Qc.Qt.ItemDataRole.UserRole + 5
+CHECK = Qc.Qt.CheckState
+
+
+def fmt_time(ts: float) -> str:
+    import datetime
+
+    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""
+
+
+class SortItem(Qw.QTreeWidgetItem):
+    """Tree item that sorts by a hidden key (numbers, dates) instead of by its text."""
+
+    def __lt__(self, other) -> bool:
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        a, b = self.data(col, SORT_ROLE), other.data(col, SORT_ROLE)
+        if a is not None and b is not None:
+            return a < b
+        return self.text(col).lower() < other.text(col).lower()
+
+
+@dataclass
+class Node:
+    kind: str  # "top" | "dir" | "file"
+    row: int  # index into MainWindow.rows
+    rel: str = ""  # path inside the series (posix); "" for the series itself
+    files: Optional[list] = None  # files below this node
 
 
 def data_dir() -> Path:
@@ -162,17 +190,27 @@ class MainWindow(Qw.QMainWindow):
         top.addWidget(self.filter)
         top.addWidget(self.only_new)
 
-        # ---- table
-        self.table = Qw.QTableWidget(0, len(HEADERS))
-        self.table.setHorizontalHeaderLabels(HEADERS)
+        # ---- tree (series -> folders -> files)
+        self.table = Qw.QTreeWidget()
+        self.table.setHeaderLabels(HEADERS)
         self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(Qw.QAbstractItemView.SelectionBehavior.SelectRows)
-        h = self.table.horizontalHeader()
+        self.table.setUniformRowHeights(True)
+        self.table.setSelectionMode(Qw.QAbstractItemView.SelectionMode.ExtendedSelection)
+        h = self.table.header()
         h.setSectionResizeMode(Qw.QHeaderView.ResizeMode.Interactive)
-        for c, w in zip(range(7), (300, 300, 110, 60, 60, 150, 180)):
+        h.setSectionsMovable(True)
+        for c, w in zip(range(9), (330, 260, 110, 55, 55, 130, 130, 130, 190)):
             self.table.setColumnWidth(c, w)
         h.setStretchLastSection(True)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(COL_FOLDER, Qc.Qt.SortOrder.AscendingOrder)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.itemExpanded.connect(self._expanded)
+        self.nodes: dict = {}
+        newest = Qw.QPushButton("Newest first")
+        newest.setToolTip("Sort by last modified, newest at the top (or click any column header)")
+        newest.clicked.connect(lambda: self.table.sortByColumn(COL_MOD, Qc.Qt.SortOrder.DescendingOrder))
+        top.addWidget(newest)
 
         # ---- bottom
         bottom = Qw.QHBoxLayout()
@@ -313,79 +351,195 @@ class MainWindow(Qw.QMainWindow):
         new = sum(1 for r in self.rows if r.is_new)
         self.logline(f"Scan: {len(self.rows)} series, {new} not set up yet.")
 
+    def _device_state(self, row: int, device: str, files: list) -> "Qc.Qt.CheckState":
+        rd = self.rows[row]
+        n = sum(1 for f in files if core.file_wanted(rd.rule, device, rd.series, f))
+        if n == 0:
+            return CHECK.Unchecked
+        return CHECK.Checked if n == len(files) else CHECK.PartiallyChecked
+
+    def _make_item(self, texts: dict, keys: dict, checks=True) -> SortItem:
+        it = SortItem()
+        for c, t in texts.items():
+            it.setText(c, t)
+        for c, k in keys.items():
+            it.setData(c, SORT_ROLE, k)
+        fl = Qc.Qt.ItemFlag.ItemIsEnabled | Qc.Qt.ItemFlag.ItemIsSelectable
+        if checks:
+            fl |= Qc.Qt.ItemFlag.ItemIsUserCheckable
+        it.setFlags(fl)
+        return it
+
     def fill_table(self) -> None:
         self._loading = True
-        self.table.setRowCount(len(self.rows))
+        self.table.setSortingEnabled(False)
+        self.table.clear()
+        self.nodes = {}
         for i, r in enumerate(self.rows):
-            def item(text, editable=False, check=None):
-                it = Qw.QTableWidgetItem(text)
-                fl = Qc.Qt.ItemFlag.ItemIsEnabled | Qc.Qt.ItemFlag.ItemIsSelectable
-                if editable:
-                    fl |= Qc.Qt.ItemFlag.ItemIsEditable
-                if check is not None:
-                    fl |= Qc.Qt.ItemFlag.ItemIsUserCheckable
-                    it.setCheckState(Qc.Qt.CheckState.Checked if check else Qc.Qt.CheckState.Unchecked)
-                    it.setText("")
-                it.setFlags(fl)
-                return it
-
-            self.table.setItem(i, COL_FOLDER, item(r.series.key))
-            self.table.setItem(i, COL_NAME, item(r.rule.name, True))
-            self.table.setItem(i, COL_GROUP, item(r.rule.group, True))
-            self.table.setItem(i, COL_CAR, item("", check=r.rule.car))
-            self.table.setItem(i, COL_PHONE, item("", check=r.rule.phone))
-            n = len(r.series.files)
-            conv = sum(1 for f in r.series.files if f.suffix.lower() != ".mp3")
-            self.table.setItem(i, COL_FILES, item(f"{n}" + (f"  ({conv} to convert)" if conv else "")))
-            self.table.setItem(i, COL_STATUS, item(""))
-            self._update_status(i)
+            s = r.series
+            conv = sum(1 for f in s.files if f.suffix.lower() != ".mp3")
+            it = self._make_item(
+                {COL_FOLDER: s.key, COL_NAME: r.rule.name, COL_GROUP: r.rule.group,
+                 COL_FILES: f"{len(s.files)}" + (f"  ({conv} to convert)" if conv else ""),
+                 COL_MOD: fmt_time(s.mtime), COL_CREATED: fmt_time(s.ctime)},
+                {COL_FOLDER: s.key.lower(), COL_NAME: r.rule.name.lower(), COL_GROUP: r.rule.group.lower(),
+                 COL_FILES: len(s.files), COL_MOD: s.mtime, COL_CREATED: s.ctime})
+            it.setFlags(it.flags() | Qc.Qt.ItemFlag.ItemIsEditable)
+            self.nodes[it] = Node("top", i, "", list(s.files))
+            self.table.addTopLevelItem(it)
+            it.addChild(Qw.QTreeWidgetItem(["…"]))  # placeholder so the arrow shows; real children on expand
+            self._refresh_checks(it)
         self._loading = False
+        self.table.setSortingEnabled(True)
         self.apply_filter()
 
-    def _update_status(self, i: int) -> None:
-        r = self.rows[i]
-        it = self.table.item(i, COL_STATUS)
-        if r.rule.car and not r.rule.group.strip():
-            msg, color = "Needs a car folder (A-Z, #, …)", Qg.QColor(220, 60, 60)
-        elif r.is_new and not (r.rule.car or r.rule.phone):
+    def _expanded(self, it: Qw.QTreeWidgetItem) -> None:
+        node = self.nodes.get(it)
+        if not node or node.kind != "top":
+            return
+        if it.childCount() == 1 and it.child(0) not in self.nodes and it.child(0).text(0) == "…":
+            self._loading = True
+            it.takeChild(0)
+            self._build_children(it, node.row)
+            self._refresh_checks(it)
+            self._loading = False
+
+    def _build_children(self, top: Qw.QTreeWidgetItem, row: int) -> None:
+        s = self.rows[row].series
+        tree: dict = {}
+        for f in s.files:
+            parts = f.relative_to(s.path).parts if s.path else (f.name,)
+            d = tree
+            for p in parts[:-1]:
+                d = d.setdefault(p, {})
+            d[parts[-1]] = f
+
+        def collect(m: dict) -> list:
+            out = []
+            for v in m.values():
+                out += collect(v) if isinstance(v, dict) else [v]
+            return out
+
+        def stat(p: Path):
+            try:
+                st = p.stat()
+                return st.st_mtime, st.st_ctime, st.st_size
+            except OSError:
+                return 0.0, 0.0, 0
+
+        def add(parent: Qw.QTreeWidgetItem, m: dict, prefix: str) -> None:
+            for name in sorted((k for k, v in m.items() if isinstance(v, dict)), key=str.lower):
+                files = collect(m[name])
+                rel = f"{prefix}{name}"
+                mt = max((stat(f)[0] for f in files), default=0.0)
+                it = self._make_item({0: "📁 " + name, COL_FILES: str(len(files)), COL_MOD: fmt_time(mt)},
+                                     {0: "0" + name.lower(), COL_FILES: len(files), COL_MOD: mt})
+                self.nodes[it] = Node("dir", row, rel, files)
+                parent.addChild(it)
+                add(it, m[name], rel + "/")
+            for name in sorted((k for k, v in m.items() if not isinstance(v, dict)), key=str.lower):
+                f = m[name]
+                mt, ct, size = stat(f)
+                it = self._make_item(
+                    {0: name, COL_FILES: f"{f.suffix.lstrip('.').lower()}  {size / 1e6:.1f} MB",
+                     COL_MOD: fmt_time(mt), COL_CREATED: fmt_time(ct)},
+                    {0: "1" + name.lower(), COL_FILES: size, COL_MOD: mt, COL_CREATED: ct})
+                self.nodes[it] = Node("file", row, f"{prefix}{name}", [f])
+                parent.addChild(it)
+
+        add(top, tree, "")
+
+    def _refresh_checks(self, top: Qw.QTreeWidgetItem) -> None:
+        """Recompute the Car/Phone tick of a series row and of every opened folder/file below it."""
+        was = self._loading
+        self._loading = True
+
+        def walk(it):
+            node = self.nodes.get(it)
+            if node:
+                it.setCheckState(COL_CAR, self._device_state(node.row, "Car", node.files))
+                it.setCheckState(COL_PHONE, self._device_state(node.row, "Phone", node.files))
+            for k in range(it.childCount()):
+                walk(it.child(k))
+
+        walk(top)
+        node = self.nodes.get(top)
+        if node:
+            self._update_status(top)
+        self._loading = was
+
+    def _top_of(self, it: Qw.QTreeWidgetItem) -> Qw.QTreeWidgetItem:
+        while it.parent() is not None:
+            it = it.parent()
+        return it
+
+    def _update_status(self, top: Qw.QTreeWidgetItem) -> None:
+        node = self.nodes[top]
+        r = self.rows[node.row]
+        car = r.rule.any_wanted("Car")
+        phone = r.rule.any_wanted("Phone")
+        if car and not r.rule.group.strip():
+            msg, color = "Needs a car folder (A-Z, #, !, …)", Qg.QColor(220, 60, 60)
+        elif r.is_new and not (car or phone):
             msg, color = "NEW - tick where it goes", Qg.QColor(230, 150, 0)
-        elif r.rule.car or r.rule.phone:
-            msg, color = "", None
+        elif car or phone:
+            partial = bool(r.rule.car_over or r.rule.phone_over)
+            msg, color = ("some files picked" if partial else ""), None
         else:
             msg, color = "not synced", Qg.QColor(140, 140, 140)
-        it.setText(msg)
-        it.setForeground(Qg.QBrush(color) if color else Qg.QBrush())
+        top.setText(COL_STATUS, msg)
+        top.setForeground(COL_STATUS, Qg.QBrush(color) if color else Qg.QBrush())
 
     def apply_filter(self, *_):
         text = self.filter.text().strip().lower()
         only_new = self.only_new.isChecked()
-        for i, r in enumerate(self.rows):
+        for k in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(k)
+            r = self.rows[self.nodes[it].row]
             hide = bool(text) and text not in r.series.key.lower() and text not in r.rule.name.lower()
-            if only_new and not (r.is_new or (r.rule.car and not r.rule.group.strip())):
+            if only_new and not (r.is_new or (r.rule.any_wanted("Car") and not r.rule.group.strip())):
                 hide = True
-            self.table.setRowHidden(i, hide)
+            it.setHidden(hide)
 
-    def _item_changed(self, it: Qw.QTableWidgetItem) -> None:
+    def _item_changed(self, it: Qw.QTreeWidgetItem, col: int) -> None:
         if self._loading:
             return
-        i, c = it.row(), it.column()
-        r = self.rows[i]
-        if c == COL_NAME:
-            r.rule.name = it.text().strip()
-        elif c == COL_GROUP:
-            r.rule.group = it.text().strip()
-        elif c == COL_CAR:
-            r.rule.car = it.checkState() == Qc.Qt.CheckState.Checked
-        elif c == COL_PHONE:
-            r.rule.phone = it.checkState() == Qc.Qt.CheckState.Checked
+        node = self.nodes.get(it)
+        if node is None:
+            return
+        r = self.rows[node.row]
+        top = self._top_of(it)
+        if col in (COL_NAME, COL_GROUP):
+            if node.kind != "top":
+                return
+            text = it.text(col).strip()
+            if col == COL_NAME:
+                r.rule.name = text
+            else:
+                norm = core.normalize_group(text)
+                r.rule.group = norm
+                if norm != it.text(col):
+                    self._loading = True
+                    it.setText(COL_GROUP, norm)
+                    self._loading = False
+            it.setData(col, SORT_ROLE, it.text(col).lower())
+        elif col in (COL_CAR, COL_PHONE):
+            device = "Car" if col == COL_CAR else "Phone"
+            val = it.checkState(col) == CHECK.Checked
+            if node.kind == "top":
+                setattr(r.rule, "car" if device == "Car" else "phone", val)
+                r.rule.over(device).clear()
+            else:
+                over = r.rule.over(device)
+                for k in [k for k in over if k == node.rel or k.startswith(node.rel + "/")]:
+                    del over[k]
+                over[node.rel] = val
         else:
             return
         r.is_new = False
         self.rules[r.series.key] = r.rule
         core.save_rules(self.rules_path, self.rules)
-        self._loading = True
-        self._update_status(i)
-        self._loading = False
+        self._refresh_checks(top)
 
     # ------------------------------------------------------------------ settings / devices
     def _adb(self) -> str:
@@ -426,11 +580,11 @@ class MainWindow(Qw.QMainWindow):
     def sync(self) -> None:
         if self.worker is not None:
             return
-        chosen = [(r.series, r.rule) for r in self.rows if r.rule.car or r.rule.phone]
+        chosen = [(r.series, r.rule) for r in self.rows if r.rule.any_wanted("Car") or r.rule.any_wanted("Phone")]
         if not chosen:
-            Qw.QMessageBox.information(self, "MusicSync", "Nothing is ticked yet. Tick Car and/or Phone on some series.")
+            Qw.QMessageBox.information(self, "MusicSync", "Nothing is ticked yet. Tick Car and/or Phone on a series, or open it and tick single files.")
             return
-        bad = [r.series.key for r in self.rows if r.rule.car and not r.rule.group.strip()]
+        bad = [r.series.key for r in self.rows if r.rule.any_wanted("Car") and not r.rule.group.strip()]
         if bad:
             Qw.QMessageBox.warning(self, "MusicSync",
                                    "These need a car folder (a letter, #, or e.g. !Current Season):\n\n" + "\n".join(bad[:20]))
@@ -439,7 +593,7 @@ class MainWindow(Qw.QMainWindow):
             Qw.QMessageBox.warning(self, "MusicSync", "A ticked series has an empty name.")
             return
         devs = self.make_devices()
-        need = {"Car": any(r.car for _s, r in chosen), "Phone": any(r.phone for _s, r in chosen)}
+        need = {"Car": any(r.any_wanted("Car") for _s, r in chosen), "Phone": any(r.any_wanted("Phone") for _s, r in chosen)}
         if need["Phone"] and not self.settings.phone_music:
             Qw.QMessageBox.warning(self, "MusicSync", "Set the phone's Music folder in Settings first.")
             return
