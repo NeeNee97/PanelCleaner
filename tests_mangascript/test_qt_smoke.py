@@ -189,15 +189,20 @@ def test_quick_set_panel(qapp, tmp_path):
     w.quick.speakers.itemClicked.emit(w.quick.speakers.item(1))  # K
     qapp.processEvents()
     assert w.project.pages[0].lines[0].character == "K"
-    assert w.table.currentIndex().row() == 1  # moved one row down
-    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(0))  # o
+    assert w.table.currentIndex().row() == 0  # font still empty: stays on the row
+    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(0))  # o -> row complete
     qapp.processEvents()
-    assert w.project.pages[0].lines[1].font == "o"
+    assert w.project.pages[0].lines[0].font == "o"
+    assert w.table.currentIndex().row() == 1  # now moved down
+    assert w.table.currentIndex().column() == w._quick_col()
+    # skip button: go down without filling
+    w.quick.skip_btn.click()
+    qapp.processEvents()
     assert w.table.currentIndex().row() == 2
-    # last row: stays
-    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(1))
+    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(1))  # b on the last row
     qapp.processEvents()
     assert w.project.pages[0].lines[2].font == "b" and w.table.currentIndex().row() == 2
+    assert w.project.pages[0].lines[1].character == ""  # skipped row left untouched
     # saved in the project file
     proj = tmp_path / "q.msproj"
     w.project.path = str(proj)
@@ -205,5 +210,21 @@ def test_quick_set_panel(qapp, tmp_path):
     from mangascript.model import Project
 
     assert Project.load(proj).fonts.startswith("o: Wild")
+    w.dirty = False
+    w.close()
+
+
+def test_theme(qapp, tmp_path):
+    from mangascript.app import apply_theme
+
+    apply_theme("dark")
+    assert qapp.palette().window().color().lightness() < 100
+    apply_theme("light")
+    assert qapp.palette().window().color().lightness() > 150
+    apply_theme("system")
+    w = MainWindow(data_dir=tmp_path / "data")
+    w.set_theme("dark")
+    assert w.theme_actions["dark"].isChecked()
+    w.set_theme("system")
     w.dirty = False
     w.close()

@@ -38,6 +38,45 @@ def app_data_dir() -> Path:
     return Path.cwd() / "mangascript_data"
 
 
+_ORIG_STYLE: Optional[str] = None
+
+
+def apply_theme(mode: str) -> None:
+    """mode: 'system' (leave Qt/Windows alone), 'light' or 'dark'."""
+    global _ORIG_STYLE
+    app = Qw.QApplication.instance()
+    if app is None:
+        return
+    if _ORIG_STYLE is None:
+        _ORIG_STYLE = app.style().objectName()
+    if mode == "system":
+        app.setStyle(_ORIG_STYLE)
+        app.setPalette(app.style().standardPalette())
+        return
+    app.setStyle("Fusion")
+    if mode == "light":
+        app.setPalette(app.style().standardPalette())
+        return
+    P, C, G = Qg.QPalette, Qg.QColor, Qg.QPalette.ColorGroup
+    pal = Qg.QPalette()
+    role = {
+        P.ColorRole.Window: C(45, 45, 48), P.ColorRole.WindowText: C(230, 230, 230),
+        P.ColorRole.Base: C(30, 30, 32), P.ColorRole.AlternateBase: C(40, 40, 44),
+        P.ColorRole.Text: C(230, 230, 230), P.ColorRole.Button: C(58, 58, 62),
+        P.ColorRole.ButtonText: C(230, 230, 230), P.ColorRole.ToolTipBase: C(60, 60, 64),
+        P.ColorRole.ToolTipText: C(235, 235, 235), P.ColorRole.Highlight: C(42, 130, 218),
+        P.ColorRole.HighlightedText: C(255, 255, 255), P.ColorRole.Link: C(90, 160, 255),
+        P.ColorRole.BrightText: C(255, 90, 90), P.ColorRole.PlaceholderText: C(140, 140, 145),
+        P.ColorRole.Light: C(80, 80, 85), P.ColorRole.Midlight: C(65, 65, 70),
+        P.ColorRole.Mid: C(50, 50, 54), P.ColorRole.Dark: C(25, 25, 27), P.ColorRole.Shadow: C(0, 0, 0),
+    }
+    for r, c in role.items():
+        pal.setColor(r, c)
+    for r in (P.ColorRole.WindowText, P.ColorRole.Text, P.ColorRole.ButtonText):
+        pal.setColor(G.Disabled, r, C(120, 120, 125))
+    app.setPalette(pal)
+
+
 class OcrWorker(Qc.QThread):
     progress = Qc.Signal(str, int, int)
     finished_ok = Qc.Signal(object)
@@ -123,6 +162,7 @@ class QuickSetPanel(Qw.QDialog):
     """Floating panel: speakers on the left, fonts on the right. Clicking a line sets that value."""
 
     picked = Qc.Signal(str, str)  # column key, value
+    skip = Qc.Signal()  # "next row" without filling both
     closed = Qc.Signal()
 
     def __init__(self, parent=None):
@@ -143,9 +183,13 @@ class QuickSetPanel(Qw.QDialog):
             lst.itemClicked.connect(lambda it, k=key: self.picked.emit(k, it.data(Qc.Qt.ItemDataRole.UserRole)))
             lst.setFocusPolicy(Qc.Qt.FocusPolicy.NoFocus)
         lay.addLayout(cols)
-        self.move_down = Qw.QCheckBox("Move down one row after setting")
-        self.move_down.setChecked(True)
-        lay.addWidget(self.move_down)
+        self.skip_btn = Qw.QPushButton("Next row ↓  (skip, fill the rest by hand later)")
+        self.skip_btn.setFocusPolicy(Qc.Qt.FocusPolicy.NoFocus)
+        self.skip_btn.clicked.connect(self.skip.emit)
+        lay.addWidget(self.skip_btn)
+        hint = Qw.QLabel("Moves down by itself once both Speaker and Font of the row are filled.")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
         self.resize(520, 380)
 
     @staticmethod
@@ -289,6 +333,15 @@ class MainWindow(Qw.QMainWindow):
         v = m.addMenu("&View")
         for a in (self.a_fit, self.a_font):
             v.addAction(a)
+        theme = v.addMenu("Theme")
+        group = Qg.QActionGroup(self)
+        self.theme_actions = {}
+        for key, label in (("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")):
+            act = Qg.QAction(label, self, checkable=True)
+            act.triggered.connect(lambda _c=False, k=key: self.set_theme(k))
+            group.addAction(act)
+            theme.addAction(act)
+            self.theme_actions[key] = act
         s = m.addMenu("&Project")
         for a in (self.a_short, self.a_fonts, self.a_symbols, self.a_set):
             s.addAction(a)
@@ -307,7 +360,14 @@ class MainWindow(Qw.QMainWindow):
         tb.addWidget(self.size_spin)
 
     # ------------------------------------------------------------------ settings / font
+    def set_theme(self, mode: str) -> None:
+        apply_theme(mode)
+        self.theme_actions[mode].setChecked(True)
+        self.settings.setValue("theme", mode)
+
     def _restore_settings(self) -> None:
+        mode = str(self.settings.value("theme", "system"))
+        self.set_theme(mode if mode in self.theme_actions else "system")
         fam = self.settings.value("font_family", "Yu Gothic UI")
         size = int(self.settings.value("font_size", 12))
         self.text_font = Qg.QFont(fam, size)
@@ -674,6 +734,7 @@ class MainWindow(Qw.QMainWindow):
             if self.quick is None:
                 self.quick = QuickSetPanel(self)
                 self.quick.picked.connect(self.quick_set)
+                self.quick.skip.connect(self.quick_skip)
                 self.quick.closed.connect(lambda: self.a_quick.setChecked(False))
             self._refresh_quick()
             self.quick.show()
@@ -685,20 +746,39 @@ class MainWindow(Qw.QMainWindow):
         if self.quick is not None:
             self.quick.fill(self.project.shorthands, self.project.fonts)
 
+    def _quick_col(self) -> int:
+        """The leftmost visible of the Speaker / Font columns (where quick setting continues)."""
+        h = self.table.horizontalHeader()
+        cols = [COLUMN_KEYS.index("character"), COLUMN_KEYS.index("font")]
+        vis = [c for c in cols if not h.isSectionHidden(c)] or cols
+        return min(vis, key=lambda c: h.visualIndex(c))
+
+    def _quick_go_next_row(self, row: int) -> None:
+        nxt = min(row + 1, self.model.rowCount() - 1)
+        self.table._hint = "end"
+        self.table.setCurrentIndex(self.model.index(nxt, self._quick_col()))
+
     def quick_set(self, column: str, value: str) -> None:
-        """Set Speaker or Font of the current row to the clicked value, then go one row down."""
+        """Set Speaker or Font of the current row; move down once both are filled."""
         idx = self.table.currentIndex()
-        if self._page() is None or not idx.isValid():
+        page = self._page()
+        if page is None or not idx.isValid():
             self.status.showMessage("Select a row first.", 3000)
             return
         col = COLUMN_KEYS.index(column)
         self.table.commit_open_editor()
         row = idx.row()
         self.model.setData(self.model.index(row, col), value)
-        if self.quick is not None and self.quick.move_down.isChecked():
-            nxt = min(row + 1, self.model.rowCount() - 1)
-            self.table._hint = "end"
-            self.table.setCurrentIndex(self.model.index(nxt, idx.column()))
+        line = page.lines[row]
+        if line.character.strip() and line.font.strip():
+            self._quick_go_next_row(row)
+
+    def quick_skip(self) -> None:
+        idx = self.table.currentIndex()
+        if self._page() is None or not idx.isValid():
+            return
+        self.table.commit_open_editor()
+        self._quick_go_next_row(idx.row())
 
     def edit_symbols(self) -> None:
         dlg = ShorthandDialog(self.project.symbols, self.text_font, self, "Symbol shortcuts", SYMBOL_HELP)
