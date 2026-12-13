@@ -149,7 +149,8 @@ def test_sync_flow_copies_files(qapp, tmp_path, monkeypatch):
         qapp.processEvents()
         Qc.QThread.msleep(10)
     assert (drive / "Y" / "Yuru Yuri" / "01.mp3").exists()
-    assert (drive / "Y" / "Yuru Yuri" / "S2" / "03.mp3").exists()
+    assert (drive / "Y" / "Yuru Yuri" / "03.mp3").exists()  # subfolder S2 is ignored (flattened)
+    assert not (drive / "Y" / "Yuru Yuri" / "S2").exists()
     assert any("3 copied" in str(x) for x in shown), shown
     # finished series is marked up to date and can be filtered out
     yy = tops(w)["Yuru Yuri"]

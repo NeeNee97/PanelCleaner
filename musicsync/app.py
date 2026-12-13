@@ -230,6 +230,9 @@ class MainWindow(Qw.QMainWindow):
         for c, w in zip(range(11), (330, 260, 110, 55, 55, 110, 130, 130, 130, 85, 190)):
             self.table.setColumnWidth(c, w)
         h.setStretchLastSection(True)
+        self.table.setColumnHidden(COL_KEEP, True)  # subfolders are ignored by default; column is optional
+        h.setContextMenuPolicy(Qc.Qt.ContextMenuPolicy.CustomContextMenu)
+        h.customContextMenuRequested.connect(self._header_menu)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(COL_FOLDER, Qc.Qt.SortOrder.AscendingOrder)
         self.table.itemChanged.connect(self._item_changed)
@@ -571,6 +574,19 @@ class MainWindow(Qw.QMainWindow):
         if node:
             self._update_status(top)
         self._loading = was
+
+    def _header_menu(self, pos) -> None:
+        h = self.table.header()
+        menu = Qw.QMenu(self)
+        for c, title in enumerate(HEADERS):
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(not self.table.isColumnHidden(c))
+            act.setData(c)
+        chosen = menu.exec(h.mapToGlobal(pos))
+        if chosen is not None:
+            c = chosen.data()
+            self.table.setColumnHidden(c, not self.table.isColumnHidden(c))
 
     def _clicked(self, it: Qw.QTreeWidgetItem, col: int) -> None:
         """Click on a folder name: open it with all its subfolders (click again to close)."""
