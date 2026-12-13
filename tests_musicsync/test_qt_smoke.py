@@ -6,7 +6,8 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6 import QtCore as Qc, QtWidgets as Qw
 
-from musicsync.app import COL_CAR, COL_GROUP, COL_MOD, COL_NAME, COL_PHONE, COL_STATUS, MainWindow
+from musicsync.app import (COL_CAR, COL_DONE, COL_FOLDER, COL_GROUP, COL_KEEP, COL_MOD, COL_NAME, COL_PHONE,
+                           COL_STATUS, MainWindow)
 
 CHECK = Qc.Qt.CheckState
 
@@ -173,3 +174,84 @@ def test_sync_flow_copies_files(qapp, tmp_path, monkeypatch):
     assert tops(w)["Yuru Yuri"].text(COL_STATUS).startswith("1 to copy")
     assert not (drive / "Y" / "Yuru Yuri" / "04.mp3").exists()
     w.close()
+
+
+def test_click_opens_everything_and_no_editor(qapp, tmp_path):
+    lib = make_lib(tmp_path)
+    (lib / "Yuru Yuri" / "S2" / "deep").mkdir()
+    (lib / "Yuru Yuri" / "S2" / "deep" / "09.mp3").write_bytes(b"x")
+    w = MainWindow(home=tmp_path / "home")
+    w.show()
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    yy = tops(w)["Yuru Yuri"]
+    w.table.itemClicked.emit(yy, COL_FOLDER)  # click on the folder name
+    qapp.processEvents()
+    assert yy.isExpanded()
+    s2 = [yy.child(i) for i in range(yy.childCount()) if yy.child(i).text(0) == "📁 S2"][0]
+    assert s2.isExpanded()  # subfolders opened too
+    deep = [s2.child(i) for i in range(s2.childCount()) if "deep" in s2.child(i).text(0)][0]
+    assert deep.isExpanded()
+    w.table.itemClicked.emit(yy, COL_FOLDER)  # again: closes
+    assert not yy.isExpanded()
+    # the folder-name cell never opens an editor; Series name does
+    opt = Qw.QStyleOptionViewItem()
+    delegate = w.table.itemDelegate()
+    assert delegate.createEditor(w.table.viewport(), opt, w.table.indexFromItem(yy, COL_FOLDER)) is None
+    assert delegate.createEditor(w.table.viewport(), opt, w.table.indexFromItem(yy, COL_NAME)) is not None
+    w.close()
+
+
+def test_keep_subfolders_column(qapp, tmp_path):
+    from musicsync import core
+
+    lib = make_lib(tmp_path)
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    yy = tops(w)["Yuru Yuri"]
+    rd = [r for r in w.rows if r.series.key == "Yuru Yuri"][0]
+    s2 = [f for f in rd.series.files if f.name == "02.mp3"][0]
+    assert core.dest_rel("n", "Y", rd.series, s2, rd.rule)[0].as_posix() == "Y/n/02.mp3"  # flattened by default
+    yy.setCheckState(COL_KEEP, CHECK.Checked)
+    assert core.dest_rel("n", "Y", rd.series, s2, rd.rule)[0].as_posix() == "Y/n/S2/02.mp3"
+    yy.setExpanded(True)
+    qapp.processEvents()
+    folder = [yy.child(i) for i in range(yy.childCount()) if yy.child(i).text(0) == "📁 S2"][0]
+    folder.setCheckState(COL_KEEP, CHECK.Unchecked)  # this one subfolder flattened again
+    assert core.dest_rel("n", "Y", rd.series, s2, rd.rule)[0].as_posix() == "Y/n/02.mp3"
+    w.close()
+
+
+def test_manual_done_marks_and_ranges(qapp, tmp_path):
+    lib = tmp_path / "lib"
+    for i, name in enumerate(["A", "B", "C", "D"]):
+        (lib / name).mkdir(parents=True)
+        f = lib / name / "1.mp3"
+        f.write_bytes(b"x")
+        os.utime(f, (1_000_000_000 + i * 1000, 1_000_000_000 + i * 1000))
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    w.table.sortByColumn(COL_MOD, Qc.Qt.SortOrder.DescendingOrder)  # D, C, B, A
+    t = tops(w)
+    w._mark_range(t["B"], below=True)  # B and everything older (A)
+    assert t["A"].isHidden() and t["B"].isHidden() and not t["C"].isHidden() and not t["D"].isHidden()
+    assert t["A"].checkState(COL_DONE) == CHECK.Checked
+    w.show_hidden.setChecked(True)
+    assert not t["A"].isHidden() and "hidden" in t["A"].text(COL_STATUS)
+    w.show_hidden.setChecked(False)
+    # a new file in a hidden folder makes it show up again
+    (lib / "A" / "2.mp3").write_bytes(b"x")
+    w.close()
+    w2 = MainWindow(home=tmp_path / "home")  # marks are remembered
+    w2.settings.root = str(lib)
+    w2.rescan()
+    wait_idle(w2, qapp)
+    t2 = tops(w2)
+    assert t2["B"].isHidden() and not t2["A"].isHidden()
+    assert "changed since" in t2["A"].text(COL_STATUS)
+    w2.close()

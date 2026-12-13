@@ -57,6 +57,14 @@ class Rule:
     # ... except/plus these individual folders/files: {path inside the series (posix): True/False}
     car_over: dict = field(default_factory=dict)
     phone_over: dict = field(default_factory=dict)
+    # subfolders inside the series: by default their files go straight into the series folder
+    # (flattened). keep_subs keeps the folder names; keep_over overrides it per subfolder.
+    keep_subs: bool = False
+    keep_over: dict = field(default_factory=dict)
+    # manual "done" mark, only valid while the series is unchanged
+    hidden: bool = False
+    hidden_mtime: float = 0.0
+    hidden_n: int = 0
 
     def over(self, device: str) -> dict:
         return self.car_over if device == "Car" else self.phone_over
@@ -94,6 +102,18 @@ def file_wanted(rule: Rule, device: str, series: "Series", src: Path) -> bool:
                 break
             key = key.rsplit("/", 1)[0]
     return rule.ticked(device)
+
+
+def keep_dir(rule: Rule, dir_rel: str) -> bool:
+    """Is the subfolder (path inside the series, posix) kept in the destination path?"""
+    key = dir_rel
+    while True:
+        if key in rule.keep_over:
+            return bool(rule.keep_over[key])
+        if "/" not in key:
+            break
+        key = key.rsplit("/", 1)[0]
+    return rule.keep_subs
 
 
 def load_rules(path: Path) -> dict[str, Rule]:
@@ -333,9 +353,15 @@ class Job:
     convert: bool
 
 
-def dest_rel(row_name: str, group: Optional[str], series: Series, src: Path) -> tuple[PurePosixPath, bool]:
+def dest_rel(row_name: str, group: Optional[str], series: Series, src: Path,
+             rule: Optional[Rule] = None) -> tuple[PurePosixPath, bool]:
     convert = src.suffix.lower() != ".mp3"
-    sub = src.relative_to(series.path).parent.parts if series.path else ()
+    sub: list[str] = []
+    if series.path:
+        dirs = src.relative_to(series.path).parent.parts
+        for k, d in enumerate(dirs):
+            if rule is not None and keep_dir(rule, "/".join(dirs[: k + 1])):
+                sub.append(d)
     fname = sanitize(src.stem + ".mp3") if convert else sanitize(src.name)
     parts = []
     if group:
@@ -350,6 +376,7 @@ def make_plan(
     devices: dict[str, Device],
     log: Callable[[str], None] = lambda s: None,
     should_cancel: Callable[[], bool] = lambda: False,
+    skipped: Optional[list] = None,
 ) -> tuple[list[Job], dict[str, int]]:
     """Jobs for every file not already on the device. Existing files are never touched."""
     jobs: list[Job] = []
@@ -366,9 +393,11 @@ def make_plan(
             for src in series.files:
                 if not file_wanted(rule, dev_name, series, src):
                     continue
-                rel, conv = dest_rel(rule.name, rule.group if dev_name == "Car" else None, series, src)
+                rel, conv = dest_rel(rule.name, rule.group if dev_name == "Car" else None, series, src, rule)
                 if rel in seen:
                     log(f"skipped (same target name already used): {src.name}")
+                    if skipped is not None:
+                        skipped.append(f"[{dev_name}] {series.key}: {src.relative_to(series.path) if series.path else src.name}")
                     continue
                 seen.add(rel)
                 folder = rel.parent

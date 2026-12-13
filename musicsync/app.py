@@ -17,9 +17,10 @@ from . import __version__
 from . import core
 from .core import AdbPhone, Pendrive, Rule, Series, Settings
 
-COL_FOLDER, COL_NAME, COL_GROUP, COL_CAR, COL_PHONE, COL_FILES, COL_MOD, COL_CREATED, COL_STATUS = range(9)
-HEADERS = ["Folder in library", "Series name (on devices)", "Car folder", "Car", "Phone", "Files",
-           "Modified", "Created", "Status"]
+(COL_FOLDER, COL_NAME, COL_GROUP, COL_CAR, COL_PHONE, COL_KEEP, COL_FILES, COL_MOD, COL_CREATED,
+ COL_DONE, COL_STATUS) = range(11)
+HEADERS = ["Folder in library", "Series name (on devices)", "Car folder", "Car", "Phone", "Keep subfolders",
+           "Files", "Modified", "Created", "Done (hide)", "Status"]
 SORT_ROLE = Qc.Qt.ItemDataRole.UserRole + 5
 CHECK = Qc.Qt.CheckState
 
@@ -39,6 +40,21 @@ class SortItem(Qw.QTreeWidgetItem):
         if a is not None and b is not None:
             return a < b
         return self.text(col).lower() < other.text(col).lower()
+
+
+class TreeDelegate(Qw.QStyledItemDelegate):
+    """Only the Series name and Car folder cells of a series row open an editor."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win.table)
+        self.win = win
+
+    def createEditor(self, parent, option, index):
+        it = self.win.table.itemFromIndex(index)
+        node = self.win.nodes.get(it) if it is not None else None
+        if node and node.kind == "top" and index.column() in (COL_NAME, COL_GROUP):
+            return super().createEditor(parent, option, index)
+        return None
 
 
 @dataclass
@@ -192,11 +208,15 @@ class MainWindow(Qw.QMainWindow):
             self.show_combo.addItem(label, key)
         self.show_combo.setToolTip("Up to date = everything ticked is already on the devices (use Check contents)")
         self.show_combo.currentIndexChanged.connect(self.apply_filter)
+        self.show_hidden = Qw.QCheckBox("Show hidden")
+        self.show_hidden.setToolTip("Folders you marked as done are hidden; tick to see them again")
+        self.show_hidden.toggled.connect(self.apply_filter)
         for w in (b_root, self.root_label):
             top.addWidget(w, 1 if w is self.root_label else 0)
         top.addWidget(b_scan)
         top.addWidget(self.filter)
         top.addWidget(self.show_combo)
+        top.addWidget(self.show_hidden)
 
         # ---- tree (series -> folders -> files)
         self.table = Qw.QTreeWidget()
@@ -207,13 +227,18 @@ class MainWindow(Qw.QMainWindow):
         h = self.table.header()
         h.setSectionResizeMode(Qw.QHeaderView.ResizeMode.Interactive)
         h.setSectionsMovable(True)
-        for c, w in zip(range(9), (330, 260, 110, 55, 55, 130, 130, 130, 190)):
+        for c, w in zip(range(11), (330, 260, 110, 55, 55, 110, 130, 130, 130, 85, 190)):
             self.table.setColumnWidth(c, w)
         h.setStretchLastSection(True)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(COL_FOLDER, Qc.Qt.SortOrder.AscendingOrder)
         self.table.itemChanged.connect(self._item_changed)
         self.table.itemExpanded.connect(self._expanded)
+        self.table.setExpandsOnDoubleClick(False)
+        self.table.setItemDelegate(TreeDelegate(self))
+        self.table.itemClicked.connect(self._clicked)
+        self.table.setContextMenuPolicy(Qc.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._tree_menu)
         self.nodes: dict = {}
         newest = Qw.QPushButton("Newest first")
         newest.setToolTip("Sort by last modified, newest at the top (or click any column header)")
@@ -289,6 +314,11 @@ class MainWindow(Qw.QMainWindow):
             return "unchecked", 0
         left = sum(rec[d] for d in wanted)
         return ("pending" if left else "uptodate"), left
+
+    @staticmethod
+    def _is_hidden(r: "RowData") -> bool:
+        """Marked done by hand - and unchanged since (a new file makes the folder show up again)."""
+        return r.rule.hidden and r.rule.hidden_mtime == r.series.mtime and r.rule.hidden_n == len(r.series.files)
 
     def _category(self, r: "RowData") -> str:
         wanted = r.rule.any_wanted("Car") or r.rule.any_wanted("Phone")
@@ -527,6 +557,12 @@ class MainWindow(Qw.QMainWindow):
             if node:
                 it.setCheckState(COL_CAR, self._device_state(node.row, "Car", node.files))
                 it.setCheckState(COL_PHONE, self._device_state(node.row, "Phone", node.files))
+                rd = self.rows[node.row]
+                if node.kind == "top":
+                    it.setCheckState(COL_KEEP, CHECK.Checked if rd.rule.keep_subs else CHECK.Unchecked)
+                    it.setCheckState(COL_DONE, CHECK.Checked if self._is_hidden(rd) else CHECK.Unchecked)
+                elif node.kind == "dir":
+                    it.setCheckState(COL_KEEP, CHECK.Checked if core.keep_dir(rd.rule, node.rel) else CHECK.Unchecked)
             for k in range(it.childCount()):
                 walk(it.child(k))
 
@@ -535,6 +571,67 @@ class MainWindow(Qw.QMainWindow):
         if node:
             self._update_status(top)
         self._loading = was
+
+    def _clicked(self, it: Qw.QTreeWidgetItem, col: int) -> None:
+        """Click on a folder name: open it with all its subfolders (click again to close)."""
+        if col != COL_FOLDER:
+            return
+        node = self.nodes.get(it)
+        if not node or node.kind == "file":
+            return
+        if Qw.QApplication.keyboardModifiers() & (Qc.Qt.KeyboardModifier.ControlModifier
+                                                    | Qc.Qt.KeyboardModifier.ShiftModifier):
+            return  # keep Ctrl/Shift for selecting several rows
+        if it.isExpanded():
+            self.table.collapseItem(it)
+        else:
+            self.table.expandItem(it)  # builds the children the first time
+            self.table.expandRecursively(self.table.indexFromItem(it))
+
+    def _set_done(self, tops: list, done: bool) -> None:
+        for it in tops:
+            node = self.nodes.get(it)
+            if not node or node.kind != "top":
+                continue
+            r = self.rows[node.row]
+            r.rule.hidden = done
+            r.rule.hidden_mtime = r.series.mtime if done else 0.0
+            r.rule.hidden_n = len(r.series.files) if done else 0
+            r.is_new = False
+            self.rules[r.series.key] = r.rule
+        core.save_rules(self.rules_path, self.rules)
+        for it in tops:
+            if it in self.nodes:
+                self._refresh_checks(it)
+        self.apply_filter()
+
+    def _visible_tops(self) -> list:
+        """Top-level rows in the order currently on screen (respects the sorting)."""
+        return [self.table.topLevelItem(k) for k in range(self.table.topLevelItemCount())
+                if not self.table.topLevelItem(k).isHidden()]
+
+    def _mark_range(self, it: Qw.QTreeWidgetItem, below: bool) -> None:
+        """Mark this folder and everything below (or above) it, in the current sort order, as done."""
+        order = self._visible_tops()
+        if it not in order:
+            return
+        i = order.index(it)
+        self._set_done(order[i:] if below else order[: i + 1], True)
+
+    def _tree_menu(self, pos) -> None:
+        it = self.table.itemAt(pos)
+        if it is None:
+            return
+        top = self._top_of(it)
+        sel = [x for x in self.table.selectedItems() if x.parent() is None] or [top]
+        menu = Qw.QMenu(self)
+        menu.addAction("Mark as done (hide)" + (f" - {len(sel)} folders" if len(sel) > 1 else ""),
+                       lambda: self._set_done(sel, True))
+        menu.addAction("Show again (unmark)", lambda: self._set_done(sel, False))
+        menu.addSeparator()
+        menu.addAction("Mark this one and everything BELOW it as done", lambda: self._mark_range(top, True))
+        menu.addAction("Mark this one and everything ABOVE it as done", lambda: self._mark_range(top, False))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _top_of(self, it: Qw.QTreeWidgetItem) -> Qw.QTreeWidgetItem:
         while it.parent() is not None:
@@ -561,6 +658,11 @@ class MainWindow(Qw.QMainWindow):
                 msg, color = "not checked" + partial, Qg.QColor(140, 140, 140)
         else:
             msg, color = "not synced", Qg.QColor(140, 140, 140)
+        if self._is_hidden(r):
+            msg, color = "hidden (marked done)" + (f" · {msg}" if msg else ""), Qg.QColor(140, 140, 140)
+        elif r.rule.hidden:
+            msg = "changed since you marked it done" + (f" · {msg}" if msg else "")
+            color = Qg.QColor(230, 150, 0)
         top.setText(COL_STATUS, msg)
         top.setForeground(COL_STATUS, Qg.QBrush(color) if color else Qg.QBrush())
 
@@ -572,6 +674,8 @@ class MainWindow(Qw.QMainWindow):
             r = self.rows[self.nodes[it].row]
             cat = self._category(r)
             hide = bool(text) and text not in r.series.key.lower() and text not in r.rule.name.lower()
+            if self._is_hidden(r) and not self.show_hidden.isChecked():
+                hide = True
             if (mode == "hide_synced" and cat == "synced") or (mode == "only_synced" and cat != "synced") \
                     or (mode == "only_pending" and cat != "pending") or (mode == "only_new" and cat != "new"):
                 hide = True
@@ -610,6 +714,22 @@ class MainWindow(Qw.QMainWindow):
                 for k in [k for k in over if k == node.rel or k.startswith(node.rel + "/")]:
                     del over[k]
                 over[node.rel] = val
+        elif col == COL_KEEP:
+            if node.kind == "file":
+                return
+            val = it.checkState(col) == CHECK.Checked
+            if node.kind == "top":
+                r.rule.keep_subs = val
+                r.rule.keep_over.clear()
+            else:
+                for k in [k for k in r.rule.keep_over if k == node.rel or k.startswith(node.rel + "/")]:
+                    del r.rule.keep_over[k]
+                r.rule.keep_over[node.rel] = val
+        elif col == COL_DONE:
+            if node.kind != "top":
+                return
+            self._set_done([it], it.checkState(col) == CHECK.Checked)
+            return
         else:
             return
         r.is_new = False
@@ -691,13 +811,14 @@ class MainWindow(Qw.QMainWindow):
             if problems:
                 return ("problem", problems)
             jobs: list = []
+            skipped: list = []
             present = {"Car": 0, "Phone": 0}
             per: dict = {}
             for i, (series, rule) in enumerate(chosen):
                 if w.cancelled:
                     break
                 w.report(f"Checking: {series.key}", i, len(chosen))
-                j, p = core.make_plan([(series, rule)], used)
+                j, p = core.make_plan([(series, rule)], used, skipped=skipped)
                 jobs += j
                 for k in present:
                     present[k] += p[k]
@@ -706,7 +827,7 @@ class MainWindow(Qw.QMainWindow):
                     cnt[x.device] += 1
                 per[series.key] = {d: (cnt[d] if d in used and rule.any_wanted(d) else None)
                                    for d in ("Car", "Phone")}
-            return ("plan", jobs, present, per)
+            return ("plan", jobs, present, per, skipped)
 
         self.run_worker("Checking what is already on the devices…", plan, lambda res: then(res, used),
                         determinate=True)
@@ -726,8 +847,10 @@ class MainWindow(Qw.QMainWindow):
         if res[0] == "problem":
             Qw.QMessageBox.warning(self, "MusicSync", "Cannot check yet:\n\n" + "\n".join(res[1]))
             return
-        _k, jobs, present, per = res
+        _k, jobs, present, per, skipped = res
         self._store_checked(per)
+        for line in skipped[:50]:
+            self.logline("skipped (same name already used): " + line)
         done = sum(1 for c in per.values() if not any(v for v in c.values() if v))
         self.logline(f"Checked {len(per)} series: {done} up to date, {len(per) - done} with files still to copy "
                      f"({len(jobs)} files).")
@@ -736,7 +859,7 @@ class MainWindow(Qw.QMainWindow):
         if res[0] == "problem":
             Qw.QMessageBox.warning(self, "MusicSync", "Cannot sync yet:\n\n" + "\n".join(res[1]))
             return
-        _kind, jobs, present, per = res
+        _kind, jobs, present, per, skipped = res
         self._store_checked(per)
         if not jobs:
             Qw.QMessageBox.information(self, "MusicSync",
@@ -752,8 +875,12 @@ class MainWindow(Qw.QMainWindow):
         lay.addWidget(Qw.QLabel(
             f"<b>{n_dev['Car']}</b> files to the car pendrive, <b>{n_dev['Phone']}</b> files to the phone.<br>"
             f"{conv} files will be converted to MP3 ({self.settings.quality}).<br>"
-            f"Already there and left alone: car {present['Car']}, phone {present['Phone']}."))
-        box = Qw.QPlainTextEdit("\n".join(f"[{j.device}] {j.rel}" for j in jobs[:2000]))
+            f"Already there and left alone: car {present['Car']}, phone {present['Phone']}."
+            + (f"<br><span style='color:#d08000'><b>{len(skipped)} files will be skipped</b>: another file already "
+               f"has the same name once subfolders are ignored (listed at the end). Tick \"Keep subfolders\" on "
+               f"that series to keep them apart.</span>" if skipped else "")))
+        box = Qw.QPlainTextEdit("\n".join([f"[{j.device}] {j.rel}" for j in jobs[:2000]]
+                                           + (["", "SKIPPED (name already used):"] + skipped[:500] if skipped else [])))
         box.setReadOnly(True)
         lay.addWidget(box)
         bb = Qw.QDialogButtonBox(Qw.QDialogButtonBox.StandardButton.Ok | Qw.QDialogButtonBox.StandardButton.Cancel)

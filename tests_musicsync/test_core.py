@@ -39,9 +39,13 @@ def test_scan_and_dest(tmp_path):
     series = scan_library(root, Settings())
     assert [s.key for s in series] == ["Yuru Yuri"]
     s = series[0]
-    rels = {core.dest_rel("Yuru Yuri", "Y", s, f)[0].as_posix(): core.dest_rel("Yuru Yuri", "Y", s, f)[1]
+    keep = Rule(name="Yuru Yuri", keep_subs=True)
+    rels = {core.dest_rel("Yuru Yuri", "Y", s, f, keep)[0].as_posix(): core.dest_rel("Yuru Yuri", "Y", s, f, keep)[1]
             for f in s.files}
     assert rels == {"Y/Yuru Yuri/S2-Carason/01. ない・ない.mp3": True, "Y/Yuru Yuri/02.mp3": False}
+    # default: subfolders are ignored (flattened)
+    flat = {core.dest_rel("Yuru Yuri", "Y", s, f, Rule(name="Yuru Yuri"))[0].as_posix() for f in s.files}
+    assert flat == {"Y/Yuru Yuri/01. ない・ない.mp3", "Y/Yuru Yuri/02.mp3"}
     # phone: no group folder
     rel, _ = core.dest_rel("Yuru Yuri", None, s, s.files[0])
     assert rel.parts[0] == "Yuru Yuri"
@@ -116,3 +120,22 @@ def test_group_shorthand():
     assert core.normalize_group(" y ") == "Y"
     assert core.normalize_group("#") == "#"
     assert core.normalize_group("!Current Season") == "!Current Season"
+
+
+def test_flatten_keep_and_collisions(tmp_path):
+    root = tmp_path / "lib"
+    for n in ("01.mp3", "CD/01.mp3", "CD/02.mp3", "Live/05.mp3"):
+        (root / "K" / n).parent.mkdir(parents=True, exist_ok=True)
+        (root / "K" / n).write_bytes(b"x")
+    s = scan_library(root, Settings())[0]
+    dev = {"Car": Pendrive(str(tmp_path / "E"))}
+    skipped = []
+    jobs, _ = make_plan([(s, Rule(name="K", group="K", car=True))], dev, skipped=skipped)
+    assert sorted(j.rel.as_posix() for j in jobs) == ["K/K/01.mp3", "K/K/02.mp3", "K/K/05.mp3"]
+    assert len(skipped) == 1 and "CD" in skipped[0]  # CD/01.mp3 collides with 01.mp3 once flattened
+    # keep only the Live subfolder; CD stays flattened
+    jobs, _ = make_plan([(s, Rule(name="K", group="K", car=True, keep_over={"Live": True}))], dev)
+    assert "K/K/Live/05.mp3" in {j.rel.as_posix() for j in jobs}
+    # keep everything, but not CD
+    jobs, _ = make_plan([(s, Rule(name="K", group="K", car=True, keep_subs=True, keep_over={"CD": False}))], dev)
+    assert "K/K/Live/05.mp3" in {j.rel.as_posix() for j in jobs}
