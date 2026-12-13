@@ -164,9 +164,12 @@ class MainWindow(Qw.QMainWindow):
         self.rules_path = self.home / "rules.json"
         self.settings = Settings.load(self.settings_path)
         self.rules = core.load_rules(self.rules_path)
+        self.status_path = self.home / "status.json"
+        self.records: dict = self._load_records()
         self.rows: list[RowData] = []
         self._loading = False
         self.worker: Optional[FuncWorker] = None
+        self.dev_worker: Optional[FuncWorker] = None
         self.dlg: Optional[Qw.QProgressDialog] = None
         self.qs = Qc.QSettings("MusicSync", "MusicSync")
 
@@ -182,13 +185,18 @@ class MainWindow(Qw.QMainWindow):
         self.filter.setPlaceholderText("Filter…")
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(self.apply_filter)
-        self.only_new = Qw.QCheckBox("Only new / not set up")
-        self.only_new.toggled.connect(self.apply_filter)
+        self.show_combo = Qw.QComboBox()
+        for key, label in (("all", "All folders"), ("hide_synced", "Hide up to date"),
+                           ("only_synced", "Only up to date"), ("only_pending", "Only needing a copy"),
+                           ("only_new", "Only new / not set up")):
+            self.show_combo.addItem(label, key)
+        self.show_combo.setToolTip("Up to date = everything ticked is already on the devices (use Check contents)")
+        self.show_combo.currentIndexChanged.connect(self.apply_filter)
         for w in (b_root, self.root_label):
             top.addWidget(w, 1 if w is self.root_label else 0)
         top.addWidget(b_scan)
         top.addWidget(self.filter)
-        top.addWidget(self.only_new)
+        top.addWidget(self.show_combo)
 
         # ---- tree (series -> folders -> files)
         self.table = Qw.QTreeWidget()
@@ -217,6 +225,9 @@ class MainWindow(Qw.QMainWindow):
         self.dev_label = Qw.QLabel("Devices: …")
         b_dev = Qw.QPushButton("Check devices")
         b_dev.clicked.connect(self.check_devices)
+        b_check = Qw.QPushButton("Check contents")
+        b_check.setToolTip("Looks at what is already on the devices (copies nothing) and marks finished series")
+        b_check.clicked.connect(self.check_contents)
         b_set = Qw.QPushButton("Settings…")
         b_set.clicked.connect(self.open_settings)
         self.b_sync = Qw.QPushButton("Sync…")
@@ -224,6 +235,7 @@ class MainWindow(Qw.QMainWindow):
         self.b_sync.clicked.connect(self.sync)
         bottom.addWidget(self.dev_label, 1)
         bottom.addWidget(b_dev)
+        bottom.addWidget(b_check)
         bottom.addWidget(b_set)
         bottom.addWidget(self.b_sync)
 
@@ -249,6 +261,56 @@ class MainWindow(Qw.QMainWindow):
             Qc.QTimer.singleShot(200, self.rescan)  # the device check follows the scan
         else:
             Qc.QTimer.singleShot(300, self.check_devices)
+
+    # ------------------------------------------------------------------ remembered "what is on the devices"
+    def _load_records(self) -> dict:
+        import json
+
+        try:
+            return json.loads(self.status_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_records(self) -> None:
+        import json
+
+        try:
+            self.status_path.write_text(json.dumps(self.records, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _sync_state(self, r: "RowData") -> tuple[str, int]:
+        """('uptodate'|'pending'|'unchecked', files still to copy) from the last check of the devices.
+        A record only counts while the series is unchanged (same newest file time and file count)."""
+        rec = self.records.get(r.series.key)
+        wanted = [d for d in ("Car", "Phone") if r.rule.any_wanted(d)]
+        if (not rec or rec.get("mtime") != r.series.mtime or rec.get("n") != len(r.series.files)
+                or any(rec.get(d) is None for d in wanted)):
+            return "unchecked", 0
+        left = sum(rec[d] for d in wanted)
+        return ("pending" if left else "uptodate"), left
+
+    def _category(self, r: "RowData") -> str:
+        wanted = r.rule.any_wanted("Car") or r.rule.any_wanted("Phone")
+        if r.rule.any_wanted("Car") and not r.rule.group.strip():
+            return "new"
+        if not wanted:
+            return "new" if r.is_new else "off"
+        return {"uptodate": "synced"}.get(self._sync_state(r)[0], "pending")
+
+    def _store_checked(self, per: dict) -> None:
+        by_key = {r.series.key: r for r in self.rows}
+        for key, counts in per.items():
+            r = by_key.get(key)
+            if r:
+                self.records[key] = {"mtime": r.series.mtime, "n": len(r.series.files), **counts}
+        self._save_records()
+        self._refresh_all_status()
+
+    def _refresh_all_status(self) -> None:
+        for k in range(self.table.topLevelItemCount()):
+            self._update_status(self.table.topLevelItem(k))
+        self.apply_filter()
 
     # ------------------------------------------------------------------ helpers
     def _show_root(self) -> None:
@@ -489,8 +551,14 @@ class MainWindow(Qw.QMainWindow):
         elif r.is_new and not (car or phone):
             msg, color = "NEW - tick where it goes", Qg.QColor(230, 150, 0)
         elif car or phone:
-            partial = bool(r.rule.car_over or r.rule.phone_over)
-            msg, color = ("some files picked" if partial else ""), None
+            state, left = self._sync_state(r)
+            partial = " (some files picked)" if (r.rule.car_over or r.rule.phone_over) else ""
+            if state == "uptodate":
+                msg, color = "✓ up to date" + partial, Qg.QColor(40, 160, 70)
+            elif state == "pending":
+                msg, color = f"{left} to copy" + partial, Qg.QColor(230, 150, 0)
+            else:
+                msg, color = "not checked" + partial, Qg.QColor(140, 140, 140)
         else:
             msg, color = "not synced", Qg.QColor(140, 140, 140)
         top.setText(COL_STATUS, msg)
@@ -498,12 +566,14 @@ class MainWindow(Qw.QMainWindow):
 
     def apply_filter(self, *_):
         text = self.filter.text().strip().lower()
-        only_new = self.only_new.isChecked()
+        mode = self.show_combo.currentData()
         for k in range(self.table.topLevelItemCount()):
             it = self.table.topLevelItem(k)
             r = self.rows[self.nodes[it].row]
+            cat = self._category(r)
             hide = bool(text) and text not in r.series.key.lower() and text not in r.rule.name.lower()
-            if only_new and not (r.is_new or (r.rule.any_wanted("Car") and not r.rule.group.strip())):
+            if (mode == "hide_synced" and cat == "synced") or (mode == "only_synced" and cat != "synced") \
+                    or (mode == "only_pending" and cat != "pending") or (mode == "only_new" and cat != "new"):
                 hide = True
             it.setHidden(hide)
 
@@ -545,7 +615,10 @@ class MainWindow(Qw.QMainWindow):
         r.is_new = False
         self.rules[r.series.key] = r.rule
         core.save_rules(self.rules_path, self.rules)
+        if self.records.pop(r.series.key, None) is not None:
+            self._save_records()
         self._refresh_checks(top)
+        self.apply_filter()
 
     # ------------------------------------------------------------------ settings / devices
     def _adb(self) -> str:
@@ -567,8 +640,8 @@ class MainWindow(Qw.QMainWindow):
                 "Phone": AdbPhone(self.settings.phone_music, self._adb())}
 
     def check_devices(self) -> None:
-        if self.worker is not None:
-            Qc.QTimer.singleShot(500, self.check_devices)
+        """Background check of pendrive and phone. Has its own thread slot so it never blocks Sync."""
+        if self.dev_worker is not None:
             return
         self.dev_label.setText("Devices: checking…")
         devs = self.make_devices()
@@ -577,35 +650,38 @@ class MainWindow(Qw.QMainWindow):
         def done(res):
             self.dev_label.setText("Car: " + res["Car"][1] + "   |   Phone: " + res["Phone"][1])
 
-        self.worker = w
+        self.dev_worker = w
         w.done.connect(done)
         w.failed.connect(lambda e: self.dev_label.setText("Devices: check failed"))
-        w.finished.connect(lambda: setattr(self, "worker", None))  # only after the thread has really ended
+        w.finished.connect(lambda: setattr(self, "dev_worker", None))  # only after the thread has really ended
         w.start()
 
     # ------------------------------------------------------------------ sync
-    def sync(self) -> None:
+    def _validated(self):
+        """(chosen rows, devices to use) or None after telling the user what is missing."""
         if self.worker is not None:
-            return
+            self.statusBar().showMessage("Still busy with the previous step, try again in a moment.", 4000)
+            return None
         chosen = [(r.series, r.rule) for r in self.rows if r.rule.any_wanted("Car") or r.rule.any_wanted("Phone")]
         if not chosen:
             Qw.QMessageBox.information(self, "MusicSync", "Nothing is ticked yet. Tick Car and/or Phone on a series, or open it and tick single files.")
-            return
+            return None
         bad = [r.series.key for r in self.rows if r.rule.any_wanted("Car") and not r.rule.group.strip()]
         if bad:
             Qw.QMessageBox.warning(self, "MusicSync",
                                    "These need a car folder (a letter, #, or e.g. !Current Season):\n\n" + "\n".join(bad[:20]))
-            return
+            return None
         if any(not r.rule.name.strip() for _s, r in chosen):
             Qw.QMessageBox.warning(self, "MusicSync", "A ticked series has an empty name.")
-            return
+            return None
         devs = self.make_devices()
         need = {"Car": any(r.any_wanted("Car") for _s, r in chosen), "Phone": any(r.any_wanted("Phone") for _s, r in chosen)}
         if need["Phone"] and not self.settings.phone_music:
             Qw.QMessageBox.warning(self, "MusicSync", "Set the phone's Music folder in Settings first.")
-            return
-        used = {k: devs[k] for k, v in need.items() if v}
+            return None
+        return chosen, {k: devs[k] for k, v in need.items() if v}
 
+    def _start_plan(self, chosen, used, then) -> None:
         def plan(w: FuncWorker):
             problems = []
             for k, d in used.items():
@@ -614,29 +690,67 @@ class MainWindow(Qw.QMainWindow):
                     problems.append(f"{k}: {msg}")
             if problems:
                 return ("problem", problems)
-            jobs, present = core.make_plan(chosen, used, lambda s: w.report(s), lambda: w.cancelled)
-            return ("plan", jobs, present)
+            jobs: list = []
+            present = {"Car": 0, "Phone": 0}
+            per: dict = {}
+            for i, (series, rule) in enumerate(chosen):
+                if w.cancelled:
+                    break
+                w.report(f"Checking: {series.key}", i, len(chosen))
+                j, p = core.make_plan([(series, rule)], used)
+                jobs += j
+                for k in present:
+                    present[k] += p[k]
+                cnt = {"Car": 0, "Phone": 0}
+                for x in j:
+                    cnt[x.device] += 1
+                per[series.key] = {d: (cnt[d] if d in used and rule.any_wanted(d) else None)
+                                   for d in ("Car", "Phone")}
+            return ("plan", jobs, present, per)
 
-        self.run_worker("Checking what is already on the devices…", plan, lambda res: self._planned(res, used))
+        self.run_worker("Checking what is already on the devices…", plan, lambda res: then(res, used),
+                        determinate=True)
+
+    def sync(self) -> None:
+        v = self._validated()
+        if v:
+            self._start_plan(v[0], v[1], self._planned)
+
+    def check_contents(self) -> None:
+        """Look at what is on the devices (copies nothing) so finished series can be marked / hidden."""
+        v = self._validated()
+        if v:
+            self._start_plan(v[0], v[1], self._checked_only)
+
+    def _checked_only(self, res, used) -> None:
+        if res[0] == "problem":
+            Qw.QMessageBox.warning(self, "MusicSync", "Cannot check yet:\n\n" + "\n".join(res[1]))
+            return
+        _k, jobs, present, per = res
+        self._store_checked(per)
+        done = sum(1 for c in per.values() if not any(v for v in c.values() if v))
+        self.logline(f"Checked {len(per)} series: {done} up to date, {len(per) - done} with files still to copy "
+                     f"({len(jobs)} files).")
 
     def _planned(self, res, used) -> None:
         if res[0] == "problem":
             Qw.QMessageBox.warning(self, "MusicSync", "Cannot sync yet:\n\n" + "\n".join(res[1]))
             return
-        _kind, jobs, present = res
+        _kind, jobs, present, per = res
+        self._store_checked(per)
         if not jobs:
             Qw.QMessageBox.information(self, "MusicSync",
                                        "Everything is already on the devices. Nothing to copy.")
             return
-        per = {"Car": 0, "Phone": 0}
+        n_dev = {"Car": 0, "Phone": 0}
         for j in jobs:
-            per[j.device] += 1
+            n_dev[j.device] += 1
         conv = len({j.src for j in jobs if j.convert})
         d = Qw.QDialog(self)
         d.setWindowTitle("Ready to copy")
         lay = Qw.QVBoxLayout(d)
         lay.addWidget(Qw.QLabel(
-            f"<b>{per['Car']}</b> files to the car pendrive, <b>{per['Phone']}</b> files to the phone.<br>"
+            f"<b>{n_dev['Car']}</b> files to the car pendrive, <b>{n_dev['Phone']}</b> files to the phone.<br>"
             f"{conv} files will be converted to MP3 ({self.settings.quality}).<br>"
             f"Already there and left alone: car {present['Car']}, phone {present['Phone']}."))
         box = Qw.QPlainTextEdit("\n".join(f"[{j.device}] {j.rel}" for j in jobs[:2000]))
@@ -664,6 +778,14 @@ class MainWindow(Qw.QMainWindow):
         def finished(res):
             for f in fails:
                 self.logline(f)
+            if res["failed"] == 0 and res["ok"] == len(jobs):  # everything planned really got copied
+                self._store_checked({k: {d: (0 if v is not None else None) for d, v in c.items()}
+                                     for k, c in per.items()})
+            else:
+                for k in per:
+                    self.records.pop(k, None)
+                self._save_records()
+                self._refresh_all_status()
             msg = (f"Done: {res['ok']} copied, {res['converted']} converted, {res['failed']} failed.")
             self.logline(msg)
             Qw.QMessageBox.information(self, "MusicSync", msg + ("\n\nSee the log at the bottom for the failures." if res["failed"] else ""))

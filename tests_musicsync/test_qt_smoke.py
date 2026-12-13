@@ -150,4 +150,26 @@ def test_sync_flow_copies_files(qapp, tmp_path, monkeypatch):
     assert (drive / "Y" / "Yuru Yuri" / "01.mp3").exists()
     assert (drive / "Y" / "Yuru Yuri" / "S2" / "03.mp3").exists()
     assert any("3 copied" in str(x) for x in shown), shown
+    # finished series is marked up to date and can be filtered out
+    yy = tops(w)["Yuru Yuri"]
+    assert yy.text(COL_STATUS).startswith("✓")
+    w.show_combo.setCurrentIndex(w.show_combo.findData("hide_synced"))
+    assert yy.isHidden() and not tops(w)["ゆるゆり"].isHidden()
+    w.show_combo.setCurrentIndex(w.show_combo.findData("only_synced"))
+    assert not yy.isHidden() and tops(w)["ゆるゆり"].isHidden()
+    w.show_combo.setCurrentIndex(w.show_combo.findData("all"))
+    # a new file arrives in the series: it is no longer "up to date"
+    (lib / "Yuru Yuri" / "04.mp3").write_bytes(b"x")
+    os.utime(lib / "Yuru Yuri" / "04.mp3", None)
+    w.rescan()
+    wait_idle(w, qapp)
+    assert tops(w)["Yuru Yuri"].text(COL_STATUS).startswith("not checked")
+    # Check contents (copies nothing) finds exactly that one file missing
+    w.check_contents()
+    wait_idle(w, qapp)
+    for _ in range(50):
+        qapp.processEvents()
+        Qc.QThread.msleep(10)
+    assert tops(w)["Yuru Yuri"].text(COL_STATUS).startswith("1 to copy")
+    assert not (drive / "Y" / "Yuru Yuri" / "04.mp3").exists()
     w.close()
