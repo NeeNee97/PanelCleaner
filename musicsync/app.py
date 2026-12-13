@@ -671,7 +671,7 @@ class MainWindow(Qw.QMainWindow):
             Qw.QMessageBox.warning(self, "MusicSync",
                                    "These need a car folder (a letter, #, or e.g. !Current Season):\n\n" + "\n".join(bad[:20]))
             return None
-        if any(not r.rule.name.strip() for _s, r in chosen):
+        if any(not r.name.strip() for _s, r in chosen):
             Qw.QMessageBox.warning(self, "MusicSync", "A ticked series has an empty name.")
             return None
         devs = self.make_devices()

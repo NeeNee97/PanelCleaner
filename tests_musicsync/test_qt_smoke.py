@@ -67,7 +67,7 @@ def test_scan_rules_persist(qapp, tmp_path):
     wait_idle(w2, qapp)
     jp2 = tops(w2)["ゆるゆり"]
     assert jp2.text(COL_NAME) == "Yuru Yuri Japanese" and jp2.text(COL_GROUP) == "!Current Season"
-    assert jp2.checkState(COL_CAR) == CHECK.Checked and jp2.text(COL_STATUS) == ""
+    assert jp2.checkState(COL_CAR) == CHECK.Checked and jp2.text(COL_STATUS) == "not checked"
     w2.close()
 
 
