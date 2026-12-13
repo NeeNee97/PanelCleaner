@@ -93,8 +93,13 @@ SHORTHAND_HELP = (
     "These lines are written to the top of the exported sheet.")
 SYMBOL_HELP = (
     "One per line:  key: text   e.g.  1: ♥\n"
-    "While editing a cell, Alt+key inserts the text at the cursor (Ctrl+digit works too).\n"
-    "Keys are single letters or digits. Alt+Up/Down is reserved for moving rows.")
+    "While editing a cell, Ctrl+key inserts the text at the cursor.\n"
+    "Keys are the digits 0-9.")
+FONT_HELP = (
+    "Typesetting font codes, one per line, e.g.  o: Wild Words  or  b: Bold shout\n"
+    "Text before the first ':' is what goes in the Font column (and in the Typeset column).\n"
+    "One-letter codes are just typed; longer ones are completed as you type and Enter accepts.\n"
+    "They are also listed in the Quick set window.")
 
 
 class ShorthandDialog(Qw.QDialog):
@@ -114,6 +119,58 @@ class ShorthandDialog(Qw.QDialog):
         self.resize(560, 360)
 
 
+class QuickSetPanel(Qw.QDialog):
+    """Floating panel: speakers on the left, fonts on the right. Clicking a line sets that value."""
+
+    picked = Qc.Signal(str, str)  # column key, value
+    closed = Qc.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Quick set")
+        self.setWindowFlags(Qc.Qt.WindowType.Tool | Qc.Qt.WindowType.WindowStaysOnTopHint)
+        lay = Qw.QVBoxLayout(self)
+        cols = Qw.QHBoxLayout()
+        self.speakers = Qw.QListWidget()
+        self.fonts = Qw.QListWidget()
+        for title, lst, key in (("Speaker", self.speakers, "character"), ("Font", self.fonts, "font")):
+            box = Qw.QVBoxLayout()
+            lab = Qw.QLabel(f"<b>{title}</b>")
+            box.addWidget(lab)
+            box.addWidget(lst)
+            cols.addLayout(box)
+            lst.itemClicked.connect(lambda it, k=key: self.picked.emit(k, it.data(Qc.Qt.ItemDataRole.UserRole)))
+            lst.setFocusPolicy(Qc.Qt.FocusPolicy.NoFocus)
+        lay.addLayout(cols)
+        self.move_down = Qw.QCheckBox("Move down one row after setting")
+        self.move_down.setChecked(True)
+        lay.addWidget(self.move_down)
+        self.resize(520, 380)
+
+    @staticmethod
+    def _fill(lst: Qw.QListWidget, text: str) -> None:
+        lst.clear()
+        for raw in text.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            key = raw.split(":", 1)[0].strip()
+            rest = raw.split(":", 1)[1].strip() if ":" in raw else ""
+            if not key:
+                continue
+            item = Qw.QListWidgetItem(f"{key}   {rest}" if rest else key)
+            item.setData(Qc.Qt.ItemDataRole.UserRole, key)
+            lst.addItem(item)
+
+    def fill(self, shorthands: str, fonts: str) -> None:
+        self._fill(self.speakers, shorthands)
+        self._fill(self.fonts, fonts)
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self.closed.emit()
+
+
 class MainWindow(Qw.QMainWindow):
     def __init__(self, data_dir: Optional[Path] = None):
         super().__init__()
@@ -131,13 +188,15 @@ class MainWindow(Qw.QMainWindow):
         self.redo_stack: list[list] = []
         self.worker: Optional[OcrWorker] = None
         self._order_list: list[int] = []
+        self.quick: Optional[QuickSetPanel] = None
 
         # ---- widgets
         self.model = LinesModel(self)
         self.model.before_change = self._push_undo
         self.model.changed = self._on_changed
         self.table = ScriptTable(self.model, lambda: self.project.shorthand_keys(),
-                                 lambda: self.project.symbol_map())
+                                 lambda: self.project.symbol_map(),
+                                 lambda: self.project.font_keys())
         self.view = PageView()
         self.page_list = Qw.QListWidget()
         self.page_list.setMinimumWidth(110)
@@ -208,33 +267,36 @@ class MainWindow(Qw.QMainWindow):
         self.a_fit = self._act("Fit page", self.view.fit, "F")
         self.a_font = self._act("Text font…", self.choose_font)
         self.a_short = self._act("Character shorthands…", self.edit_shorthands)
-        self.a_symbols = self._act("Symbol shortcuts (Alt+key)…", self.edit_symbols)
+        self.a_symbols = self._act("Symbol shortcuts (Ctrl+digit)…", self.edit_symbols)
+        self.a_fonts = self._act("Typesetting fonts…", self.edit_fonts)
+        self.a_quick = self._act("Quick set…", self.toggle_quick, "F2",
+                                 "Floating list of speakers and fonts: click one to set it on the current row, then move down", True)
         self.a_set = self._act("Project settings…", self.edit_settings)
         self.a_rerun = self._act("Re-run OCR on this page", self.rerun_page, None,
                                  "Replace this page's rows with a fresh OCR result")
         self.a_del_page = self._act("Remove this page", self.remove_page)
 
         m = self.menuBar()
-        f = m.addMenu("File")
+        f = m.addMenu("&File")
         for a in (self.a_open_imgs, self.a_open_dir, None, self.a_load, self.a_save, self.a_save_as, None,
                   self.a_xlsx, self.a_csv, self.a_copy):
             f.addSeparator() if a is None else f.addAction(a)
-        e = m.addMenu("Edit")
+        e = m.addMenu("&Edit")
         for a in (self.a_undo, self.a_redo, None, self.a_add, self.a_del, None, self.a_draw, self.a_order, None,
                   self.a_rerun, self.a_del_page):
             e.addSeparator() if a is None else e.addAction(a)
-        v = m.addMenu("View")
+        v = m.addMenu("&View")
         for a in (self.a_fit, self.a_font):
             v.addAction(a)
-        s = m.addMenu("Project")
-        for a in (self.a_short, self.a_symbols, self.a_set):
+        s = m.addMenu("&Project")
+        for a in (self.a_short, self.a_fonts, self.a_symbols, self.a_set):
             s.addAction(a)
 
         tb = self.addToolBar("Main")
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
         for a in (self.a_open_imgs, self.a_open_dir, None, self.a_save, self.a_xlsx, None, self.a_add,
-                  self.a_del, self.a_draw, self.a_order, None, self.a_undo, self.a_redo):
+                  self.a_del, self.a_draw, self.a_order, self.a_quick, None, self.a_undo, self.a_redo):
             tb.addSeparator() if a is None else tb.addAction(a)
         tb.addSeparator()
         tb.addWidget(Qw.QLabel(" Size "))
@@ -597,6 +659,45 @@ class MainWindow(Qw.QMainWindow):
         if dlg.exec():
             self.project.shorthands = dlg.edit.toPlainText()
             self.dirty = True
+            self._refresh_quick()
+
+    def edit_fonts(self) -> None:
+        dlg = ShorthandDialog(self.project.fonts, self.text_font, self, "Typesetting fonts", FONT_HELP)
+        if dlg.exec():
+            self.project.fonts = dlg.edit.toPlainText()
+            self.dirty = True
+            self._refresh_quick()
+
+    def toggle_quick(self) -> None:
+        if self.a_quick.isChecked():
+            if self.quick is None:
+                self.quick = QuickSetPanel(self)
+                self.quick.picked.connect(self.quick_set)
+                self.quick.closed.connect(lambda: self.a_quick.setChecked(False))
+            self._refresh_quick()
+            self.quick.show()
+            self.quick.raise_()
+        elif self.quick is not None:
+            self.quick.hide()
+
+    def _refresh_quick(self) -> None:
+        if self.quick is not None:
+            self.quick.fill(self.project.shorthands, self.project.fonts)
+
+    def quick_set(self, column: str, value: str) -> None:
+        """Set Speaker or Font of the current row to the clicked value, then go one row down."""
+        idx = self.table.currentIndex()
+        if self._page() is None or not idx.isValid():
+            self.status.showMessage("Select a row first.", 3000)
+            return
+        col = COLUMN_KEYS.index(column)
+        self.table.commit_open_editor()
+        row = idx.row()
+        self.model.setData(self.model.index(row, col), value)
+        if self.quick is not None and self.quick.move_down.isChecked():
+            nxt = min(row + 1, self.model.rowCount() - 1)
+            self.table._hint = "end"
+            self.table.setCurrentIndex(self.model.index(nxt, idx.column()))
 
     def edit_symbols(self) -> None:
         dlg = ShorthandDialog(self.project.symbols, self.text_font, self, "Symbol shortcuts", SYMBOL_HELP)
@@ -656,6 +757,7 @@ class MainWindow(Qw.QMainWindow):
         self.page_index = 0
         self.dirty = False
         self.refresh_all()
+        self._refresh_quick()
         missing = [p.name for p in self.project.pages if not Path(p.path).exists()]
         if missing:
             Qw.QMessageBox.warning(self, "Missing images",
@@ -670,7 +772,7 @@ class MainWindow(Qw.QMainWindow):
                 self.dirty = False
             else:
                 tmp = Project(self.project.pages, self.project.shorthands, self.project.prefix,
-                              self.project.reading_order, symbols=self.project.symbols)
+                              self.project.reading_order, symbols=self.project.symbols, fonts=self.project.fonts)
                 tmp.save(self.data_dir / "autosave.msproj")
         except Exception:
             pass

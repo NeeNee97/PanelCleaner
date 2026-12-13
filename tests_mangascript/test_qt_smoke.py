@@ -132,11 +132,13 @@ def test_keyboard_flow(qapp, tmp_path):
     qapp.processEvents()
     assert w.table.currentIndex().row() == 2
 
-    # Symbol shortcut Alt+1 inserts the heart
+    # Symbol shortcut Ctrl+1 inserts the heart; Alt+1 no longer does anything
     ed = w.table.indexWidget(w.table.currentIndex())
     ed.setPlainText("hi")
     ed.moveCursor(Qg.QTextCursor.MoveOperation.End)
     QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.AltModifier)
+    assert ed.toPlainText() == "hi"
+    QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.ControlModifier)
     assert ed.toPlainText().endswith("♥")
 
     # Speaker: one-letter code typed as is; "4" + Enter completes the long shorthand
@@ -167,5 +169,43 @@ def test_order_click_outside_applies(qapp, tmp_path):
     w.view.order_finish.emit()  # what a click on empty space emits
     assert [ln.text for ln in w.project.pages[0].lines] == ["二", "一"]
     assert not w.a_order.isChecked()
+    w.dirty = False
+    w.close()
+
+
+def test_quick_set_panel(qapp, tmp_path):
+    a = tmp_path / "001.png"
+    make_image(a)
+    w = MainWindow(data_dir=tmp_path / "data")
+    w.project.shorthands = "S: Satoko = Kunoichi\nK: Kei"
+    w.project.fonts = "o: Wild Words\nb: Bold"
+    w.project.pages = [Page(str(a), [Line(text="一"), Line(text="二"), Line(text="三")])]
+    w.refresh_all()
+    w.show()
+    w.a_quick.setChecked(True)
+    w.toggle_quick()
+    assert w.quick.speakers.count() == 2 and w.quick.fonts.count() == 2
+    from mangascript.model import COLUMN_KEYS
+
+    _editor(w, 0, COLUMN_KEYS.index("translation"))
+    w.quick.speakers.itemClicked.emit(w.quick.speakers.item(1))  # K
+    qapp.processEvents()
+    assert w.project.pages[0].lines[0].character == "K"
+    assert w.table.currentIndex().row() == 1  # moved one row down
+    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(0))  # o
+    qapp.processEvents()
+    assert w.project.pages[0].lines[1].font == "o"
+    assert w.table.currentIndex().row() == 2
+    # last row: stays
+    w.quick.fonts.itemClicked.emit(w.quick.fonts.item(1))
+    qapp.processEvents()
+    assert w.project.pages[0].lines[2].font == "b" and w.table.currentIndex().row() == 2
+    # saved in the project file
+    proj = tmp_path / "q.msproj"
+    w.project.path = str(proj)
+    w.save_project()
+    from mangascript.model import Project
+
+    assert Project.load(proj).fonts.startswith("o: Wild")
     w.dirty = False
     w.close()

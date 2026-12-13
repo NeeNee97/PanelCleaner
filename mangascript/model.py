@@ -81,7 +81,8 @@ class Project:
     prefix: str = DEFAULT_PREFIX  # typeset text = prefix + font + translation
     reading_order: str = "manga"  # "manga" (right to left), "comic" or "auto"
     path: Optional[str] = None  # where the project file lives
-    symbols: str = DEFAULT_SYMBOLS  # one per line, "1: ♥" -> Alt+1 inserts ♥
+    symbols: str = DEFAULT_SYMBOLS  # one per line, "1: ♥" -> Ctrl+1 inserts ♥
+    fonts: str = ""  # typesetting font codes, one per line, e.g. "o: Wild Words"
 
     # ---- numbering ----
     def global_start_numbers(self) -> list[int]:
@@ -103,15 +104,27 @@ class Project:
                 keys.append(key)
         return keys
 
+    @staticmethod
+    def _keys_of(text: str) -> list[str]:
+        keys = []
+        for raw in text.splitlines():
+            key = raw.strip().split(":", 1)[0].strip()
+            if key and key not in keys:
+                keys.append(key)
+        return keys
+
+    def font_keys(self) -> list[str]:
+        return self._keys_of(self.fonts)
+
     def symbol_map(self) -> dict[str, str]:
-        """{key (lowercase, one character): text to insert} from the symbols list."""
+        """{digit: text to insert} from the symbols list."""
         out: dict[str, str] = {}
         for raw in self.symbols.splitlines():
             if ":" not in raw:
                 continue
             key, val = raw.split(":", 1)
             key, val = key.strip().lower(), val.strip()
-            if len(key) == 1 and val:
+            if len(key) == 1 and key.isdigit() and val:
                 out[key] = val
         return out
 
@@ -131,6 +144,7 @@ class Project:
             "prefix": self.prefix,
             "reading_order": self.reading_order,
             "symbols": self.symbols,
+            "fonts": self.fonts,
             "pages": [
                 {"path": rel(p.path), "abs_path": p.path, "lines": [ln.to_json() for ln in p.lines]}
                 for p in self.pages
@@ -157,6 +171,7 @@ class Project:
             prefix=str(data.get("prefix", DEFAULT_PREFIX)),
             reading_order=str(data.get("reading_order", "manga")),
             symbols=str(data.get("symbols", DEFAULT_SYMBOLS)),
+            fonts=str(data.get("fonts", "")),
             path=str(path),
         )
         for pd in data.get("pages", []):

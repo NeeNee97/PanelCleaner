@@ -201,8 +201,7 @@ class CellDelegate(Qw.QStyledItemDelegate):
         if key in ("character", "font"):
             ed = Qw.QLineEdit(parent)
             ed.setFrame(False)
-            if key == "character":
-                ed.textEdited.connect(lambda _t, e=ed: self.table.speaker_typed(e))
+            ed.textEdited.connect(lambda _t, e=ed: self.table.speaker_typed(e))
             return ed
         ed = Qw.QPlainTextEdit(parent)
         ed.setFrameShape(Qw.QFrame.Shape.NoFrame)
@@ -242,12 +241,14 @@ class ScriptTable(Qw.QTableView):
         model: LinesModel,
         shorthand_keys: Callable[[], list[str]],
         symbol_map: Callable[[], dict[str, str]] = lambda: {},
+        font_keys: Callable[[], list[str]] = lambda: [],
         parent=None,
     ):
         super().__init__(parent)
         self.lines_model = model
         self._shorthand_keys = shorthand_keys
         self._symbol_map = symbol_map
+        self._font_keys = font_keys
         self._hint = None  # ("click", QPoint) | "start" | "end" | None
         self.setModel(model)
         self.setSelectionBehavior(Qw.QAbstractItemView.SelectionBehavior.SelectItems)
@@ -346,7 +347,7 @@ class ScriptTable(Qw.QTableView):
         if len(text) <= prev or not text.strip() or ed.hasSelectedText():
             Qw.QToolTip.hideText()
             return
-        keys = self._shorthand_keys()
+        keys = self._keys_for_column()
         low = text.lower()
         if any(k.lower() == low for k in keys):
             Qw.QToolTip.hideText()
@@ -363,14 +364,25 @@ class ScriptTable(Qw.QTableView):
         else:
             Qw.QToolTip.hideText()
 
+    def _keys_for_column(self) -> list[str]:
+        col = COLUMN_KEYS[self.currentIndex().column()] if self.currentIndex().isValid() else ""
+        if col == "font":
+            return self._font_keys()
+        if col == "character":
+            return self._shorthand_keys()
+        return []
+
     def _finalize_speaker(self, ed: Qw.QLineEdit) -> None:
-        """On Enter/Tab: normalise typed shorthand case, or complete a unique longer one."""
+        """On Enter/Tab: normalise typed code case, or complete a unique longer one (Speaker and Font)."""
         txt = ed.text().strip()
-        keys = self._shorthand_keys()
-        for k in keys:
-            if k.lower() == txt.lower():
-                ed.setText(k)
-                return
+        keys = self._keys_for_column()
+        if txt in keys:
+            ed.setText(txt)
+            return
+        same = [k for k in keys if k.lower() == txt.lower()]
+        if len(same) == 1:
+            ed.setText(same[0])
+            return
         matches = [k for k in keys if len(k) > 1 and k.lower().startswith(txt.lower())]
         if txt and len(matches) == 1:
             ed.setText(matches[0])
@@ -434,13 +446,9 @@ class ScriptTable(Qw.QTableView):
             Qc.QTimer.singleShot(0, lambda d=(-1 if key == K.Key_Up else 1): self.move_selected(d))
             return True
 
-        # Symbol shortcuts: Alt+<key> (or Ctrl+<digit>)
-        ch = None
-        if K.Key_0 <= key <= K.Key_9:
-            ch = chr(ord("0") + key - K.Key_0)
-        elif K.Key_A <= key <= K.Key_Z:
-            ch = chr(ord("a") + key - K.Key_A)
-        if ch and (alt or (ctrl and ch.isdigit())) and not (alt and ctrl and not ch.isdigit()):
+        # Symbol shortcuts: Ctrl+<digit>
+        ch = chr(ord("0") + key - K.Key_0) if K.Key_0 <= key <= K.Key_9 else None
+        if ch and ctrl and not alt:
             sym = self._symbol_map().get(ch)
             if sym:
                 editor.insert(sym) if single else editor.insertPlainText(sym)
@@ -450,12 +458,12 @@ class ScriptTable(Qw.QTableView):
             if not single and (ctrl or shift or alt):
                 editor.insertPlainText("\n")
                 return True
-            if single and editor is not None and self.currentIndex().column() == COLUMN_KEYS.index("character"):
+            if single and self.currentIndex().column() in (COLUMN_KEYS.index("character"), COLUMN_KEYS.index("font")):
                 self._finalize_speaker(editor)
             self.navigate(editor, 0, 1)
             return True
         if key in (K.Key_Tab, K.Key_Backtab):
-            if single and self.currentIndex().column() == COLUMN_KEYS.index("character"):
+            if single and self.currentIndex().column() in (COLUMN_KEYS.index("character"), COLUMN_KEYS.index("font")):
                 self._finalize_speaker(editor)
             self.navigate(editor, -1 if (key == K.Key_Backtab or shift) else 1, 0, wrap=True)
             return True
@@ -548,6 +556,15 @@ class ScriptTable(Qw.QTableView):
                     h.resizeSection(logical, COLUMNS[logical][2])
             elif visible > 1:
                 h.setSectionHidden(logical, True)
+
+    def commit_open_editor(self) -> None:
+        """Save whatever is being typed and close the cell editor (so a value set from elsewhere sticks)."""
+        idx = self.currentIndex()
+        if idx.isValid():
+            ed = self.indexWidget(idx)
+            if ed is not None:
+                self.commitData(ed)
+                self.closeEditor(ed, Qw.QAbstractItemDelegate.EndEditHint.NoHint)
 
     # ------------------------------------------------------------------ rows
     def _row_header_moved(self, logical: int, old_visual: int, new_visual: int) -> None:
