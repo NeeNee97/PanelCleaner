@@ -246,8 +246,9 @@ class MainWindow(Qw.QMainWindow):
             self.restoreGeometry(geo)
         self._show_root()
         if self.settings.root and Path(self.settings.root).is_dir():
-            Qc.QTimer.singleShot(200, self.rescan)
-        Qc.QTimer.singleShot(400, self.check_devices)
+            Qc.QTimer.singleShot(200, self.rescan)  # the device check follows the scan
+        else:
+            Qc.QTimer.singleShot(300, self.check_devices)
 
     # ------------------------------------------------------------------ helpers
     def _show_root(self) -> None:
@@ -285,7 +286,11 @@ class MainWindow(Qw.QMainWindow):
                     self.dlg.canceled.disconnect()
                 except (RuntimeError, TypeError):
                     pass
-                self.dlg.close()
+                # reset() also stops the dialog's pending "show me after the minimum duration" timer, which
+                # otherwise re-opens a finished dialog forever when the work was quick
+                self.dlg.reset()
+                self.dlg.hide()
+                self.dlg.deleteLater()
                 self.dlg = None
 
         def ok(res):
@@ -350,6 +355,7 @@ class MainWindow(Qw.QMainWindow):
         self.fill_table()
         new = sum(1 for r in self.rows if r.is_new)
         self.logline(f"Scan: {len(self.rows)} series, {new} not set up yet.")
+        Qc.QTimer.singleShot(0, self.check_devices)
 
     def _device_state(self, row: int, device: str, files: list) -> "Qc.Qt.CheckState":
         rd = self.rows[row]
@@ -562,6 +568,7 @@ class MainWindow(Qw.QMainWindow):
 
     def check_devices(self) -> None:
         if self.worker is not None:
+            Qc.QTimer.singleShot(500, self.check_devices)
             return
         self.dev_label.setText("Devices: checking…")
         devs = self.make_devices()

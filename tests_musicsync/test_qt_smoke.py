@@ -109,3 +109,45 @@ def test_sort_by_date(qapp, tmp_path):
     w.table.sortByColumn(COL_MOD, Qc.Qt.SortOrder.AscendingOrder)
     assert w.table.topLevelItem(0).text(0) == "ゆるゆり"
     w.close()
+
+
+def test_progress_dialog_really_closes(qapp, tmp_path):
+    lib = make_lib(tmp_path)
+    w = MainWindow(home=tmp_path / "home")
+    w.show()
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    for _ in range(30):  # a leftover "show after minimum duration" timer would fire in here
+        qapp.processEvents()
+        Qc.QThread.msleep(10)
+    assert w.dlg is None
+    assert not [x for x in qapp.topLevelWidgets() if isinstance(x, Qw.QProgressDialog) and x.isVisible()]
+    w.close()
+
+
+def test_sync_flow_copies_files(qapp, tmp_path, monkeypatch):
+    lib = make_lib(tmp_path)
+    drive = tmp_path / "E"
+    drive.mkdir()
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.settings.pendrive = str(drive)
+    w.rescan()
+    wait_idle(w, qapp)
+    yy = tops(w)["Yuru Yuri"]
+    yy.setCheckState(COL_CAR, CHECK.Checked)
+    shown = []
+    monkeypatch.setattr(Qw.QDialog, "exec", lambda self: 1)  # "Copy" in the confirmation window
+    monkeypatch.setattr(Qw.QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
+    monkeypatch.setattr(Qw.QMessageBox, "warning", lambda *a, **k: shown.append("WARN " + a[2]))
+    w.sync()
+    wait_idle(w, qapp)  # planning
+    wait_idle(w, qapp)  # copying
+    for _ in range(100):
+        qapp.processEvents()
+        Qc.QThread.msleep(10)
+    assert (drive / "Y" / "Yuru Yuri" / "01.mp3").exists()
+    assert (drive / "Y" / "Yuru Yuri" / "S2" / "03.mp3").exists()
+    assert any("3 copied" in str(x) for x in shown), shown
+    w.close()
