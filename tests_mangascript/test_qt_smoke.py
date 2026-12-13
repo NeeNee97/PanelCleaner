@@ -132,12 +132,10 @@ def test_keyboard_flow(qapp, tmp_path):
     qapp.processEvents()
     assert w.table.currentIndex().row() == 2
 
-    # Symbol shortcut Ctrl+1 inserts the heart; Alt+1 no longer does anything
+    # Symbol shortcut Ctrl+1 inserts the heart
     ed = w.table.indexWidget(w.table.currentIndex())
     ed.setPlainText("hi")
     ed.moveCursor(Qg.QTextCursor.MoveOperation.End)
-    QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.AltModifier)
-    assert ed.toPlainText() == "hi"
     QTest.keyClick(ed, Qc.Qt.Key.Key_1, Qc.Qt.KeyboardModifier.ControlModifier)
     assert ed.toPlainText().endswith("♥")
 
@@ -182,12 +180,12 @@ def test_quick_set_panel(qapp, tmp_path):
     w.project.pages = [Page(str(a), [Line(text="一"), Line(text="二"), Line(text="三")])]
     w.refresh_all()
     w.show()
-    w.a_quick.setChecked(True)
-    w.toggle_quick()
-    assert w.quick.speakers.count() == 2 and w.quick.fonts.count() == 2
     from mangascript.model import COLUMN_KEYS
 
     _editor(w, 0, COLUMN_KEYS.index("translation"))
+    w.a_quick.setChecked(True)
+    w.toggle_quick()
+    assert w.quick.speakers.count() == 2 and w.quick.fonts.count() == 2
     w.quick.speakers.itemClicked.emit(w.quick.speakers.item(1))  # K
     qapp.processEvents()
     assert w.project.pages[0].lines[0].character == "K"

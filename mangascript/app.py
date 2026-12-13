@@ -129,6 +129,7 @@ class QuickSetPanel(Qw.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Quick set")
         self.setWindowFlags(Qc.Qt.WindowType.Tool | Qc.Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qc.Qt.WidgetAttribute.WA_ShowWithoutActivating)
         lay = Qw.QVBoxLayout(self)
         cols = Qw.QHBoxLayout()
         self.speakers = Qw.QListWidget()
