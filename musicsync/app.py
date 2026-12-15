@@ -450,6 +450,11 @@ class MainWindow(Qw.QMainWindow):
         super().__init__()
         self.setWindowTitle(f"MusicSync {__version__}")
         self.resize(1250, 760)
+        for base in (Path(getattr(sys, "_MEIPASS", "")), Path(__file__).parent):
+            icon = base / "assets" / "musicsync.png"
+            if icon.is_file():
+                self.setWindowIcon(Qg.QIcon(str(icon)))
+                break
         self.home = Path(home) if home else data_dir()
         self.home.mkdir(parents=True, exist_ok=True)
         self.pid = ""

@@ -47,7 +47,8 @@ jobs:
         shell: bash
         run: |
           pyinstaller musicsync/launcher.py --paths . --onedir --noconfirm --clean --windowed --name MusicSync \
-            --hidden-import=musicsync.app --hidden-import=mutagen
+            --hidden-import=musicsync.app --hidden-import=mutagen \
+            --icon musicsync/assets/musicsync.ico --add-data "musicsync/assets/musicsync.png:assets"
           cp -r tools/ffmpeg dist/MusicSync/ffmpeg
           cp -r tools/platform-tools dist/MusicSync/platform-tools
       - name: Self-test (Qt/mutagen imports, ffmpeg and adb run)
