@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import time
 import subprocess
 import sys
 from collections import Counter
@@ -499,6 +500,26 @@ def list_phone_files(adb: str, serial: str, remote: str) -> list[tuple[str, Opti
     return [(x, None) for x in names]
 
 
+def _replace_with_retry(tmp: Path, dest: Path, should_cancel: Callable[[], bool]) -> None:
+    """Windows often refuses to rename a big, just-written file for a moment (antivirus, indexer, thumbnails
+    hold it open): try again for a while, then copy it instead."""
+    last: Optional[Exception] = None
+    for _ in range(30):
+        try:
+            os.replace(tmp, dest)
+            return
+        except OSError as e:
+            last = e
+            if should_cancel():
+                raise Cancelled()
+            time.sleep(0.5)
+    try:
+        shutil.copyfile(tmp, dest)
+        tmp.unlink(missing_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"could not move {tmp.name} into place ({last}; copy: {e})")
+
+
 def pull_from_phone(adb: str, serial: str, remote: str, local_root: Path,
                     progress: Callable[[str, int, int], None] = lambda *_: None,
                     log: Callable[[str], None] = lambda s: None,
@@ -530,7 +551,7 @@ def pull_from_phone(adb: str, serial: str, remote: str, local_root: Path,
             code, err = _run_cancellable(_phone_cmd(adb, serial, "pull", "-a", path, str(tmp)), should_cancel)
             if code != 0 or not tmp.exists():
                 raise RuntimeError(err.decode("utf-8", "replace").strip()[-300:] or "adb pull failed")
-            os.replace(tmp, dest)
+            _replace_with_retry(tmp, dest, should_cancel)
             done["updated" if existed else "pulled"] += 1
             done["bytes"] += dest.stat().st_size
         except Cancelled:

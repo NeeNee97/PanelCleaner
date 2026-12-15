@@ -531,3 +531,24 @@ def test_dark_theme_applies_and_is_remembered(qapp, tmp_path):
     w.set_theme("system")  # leave things as they were for the other tests
     w.close()
 
+
+
+def test_log_is_written_to_a_file_and_selection_is_restored(qapp, tmp_path):
+    lib = tmp_path / "lib"
+    for n in "AB":
+        (lib / n).mkdir(parents=True)
+        (lib / n / "1.mp3").write_bytes(b"x")
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    assert "Scan: 2 series" in (tmp_path / "home" / "musicsync.log").read_text(encoding="utf-8")
+    t = tops(w)
+    t["A"].setSelected(True), t["B"].setSelected(True)
+    w._press_sel = [t["A"], t["B"]]  # as if the mouse went down on a selected row
+    t["A"].setCheckState(w.c_dev["car"], CHECK.Checked)
+    t["A"].setSelected(False)  # what the view does on release
+    w._after_press()
+    assert t["A"].isSelected() and t["B"].isSelected()
+    assert t["B"].checkState(w.c_dev["car"]) == CHECK.Checked
+    w.close()

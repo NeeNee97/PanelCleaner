@@ -552,6 +552,7 @@ class MainWindow(Qw.QMainWindow):
         self.table.customContextMenuRequested.connect(self._tree_menu)
         self.nodes: dict = {}
         self._press_sel: Optional[list] = None
+        self._keep_sel: Optional[list] = None
         self.table.viewport().installEventFilter(self)
         newest = Qw.QPushButton("Newest first")
         newest.setToolTip("Sort by last modified, newest at the top (or click any column header)")
@@ -798,6 +799,13 @@ class MainWindow(Qw.QMainWindow):
 
     def logline(self, text: str) -> None:
         self.log.appendPlainText(text)
+        try:  # also kept in a file next to the profiles: data/musicsync.log
+            import datetime
+            self.home.mkdir(parents=True, exist_ok=True)
+            with open(self.home / "musicsync.log", "a", encoding="utf-8") as f:
+                f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  [{getattr(getattr(self, 'settings', None), 'name', '')}] {text}\n")
+        except Exception:
+            pass
 
     def run_worker(self, title: str, fn, on_done, cancellable=True, determinate=False) -> None:
         if self.worker is not None:
@@ -1290,8 +1298,22 @@ class MainWindow(Qw.QMainWindow):
                 sel = self.table.selectedItems()
                 self._press_sel = sel if (item is not None and item in sel and len(sel) > 1) else None
             elif t == Qc.QEvent.Type.MouseButtonRelease:
-                Qc.QTimer.singleShot(0, lambda: setattr(self, "_press_sel", None))
+                Qc.QTimer.singleShot(0, self._after_press)
         return super().eventFilter(obj, ev)
+
+    def _after_press(self) -> None:
+        """The view collapses a multi-selection to the clicked row when the mouse is released; after a tick the
+        whole selection is put back, so every device can be ticked for the same rows."""
+        keep, self._keep_sel = self._keep_sel, None
+        self._press_sel = None
+        if keep:
+            self.table.blockSignals(True)
+            try:
+                for o in keep:
+                    if o.treeWidget() is self.table:
+                        o.setSelected(True)
+            finally:
+                self.table.blockSignals(False)
 
     def _tickable(self, it: Qw.QTreeWidgetItem) -> bool:
         node = self.nodes.get(it)
@@ -1319,6 +1341,8 @@ class MainWindow(Qw.QMainWindow):
         targets = [it]
         if it in sel and len(sel) > 1:
             targets += [o for o in sel if o is not it and self._tickable(o)]
+            if self._press_sel:  # a real mouse click: put the selection back after the release
+                self._keep_sel = list(sel)
         order = {"top": 0, "dir": 1, "file": 2}  # a series first, then the folders and files below it
         for o in sorted(targets, key=lambda x: order[self.nodes[x].kind]):
             self._apply_tick(o, dev, val)
