@@ -250,6 +250,27 @@ class SettingsDialog(Qw.QDialog):
         il.addWidget(self.ignore, 1)
         tabs.addTab(ig, "Ignore")
 
+        # ---- pull from phone
+        pu = Qw.QWidget()
+        pl = Qw.QFormLayout(pu)
+        lab2 = Qw.QLabel("The <b>Pull from phone</b> button (shown for custom-conversion profiles) copies the files "
+                         "of this phone folder that are not in the profile's folder yet. Windows does not let "
+                         "programs read a phone like a drive, so this goes through adb (USB debugging on).")
+        lab2.setWordWrap(True)
+        pl.addRow(lab2)
+        self.pull_dir = Qw.QLineEdit(s.pull_dir)
+        self.pull_dir.setPlaceholderText(core.PHONE_PULL_DEFAULT)
+        pl.addRow("Folder on the phone:", self.pull_dir)
+        pr = Qw.QHBoxLayout()
+        self.pull_serial = Qw.QLineEdit(s.pull_serial)
+        self.pull_serial.setPlaceholderText("blank = the only phone connected")
+        pr.addWidget(self.pull_serial)
+        bs = Qw.QPushButton("Pick connected phone…")
+        bs.clicked.connect(self._pick_pull_serial)
+        pr.addWidget(bs)
+        pl.addRow("adb serial:", pr)
+        tabs.addTab(pu, "Pull from phone")
+
         # ---- general
         form = Qw.QFormLayout()
         self.adb = Qw.QLineEdit(s.adb_path)
@@ -350,6 +371,24 @@ class SettingsDialog(Qw.QDialog):
         else:
             Qw.QMessageBox.information(self, "Detect", "Phone found, but no Music folder: type its folder by hand.")
 
+    def _pick_pull_serial(self) -> None:
+        lister = self.adb_tools.get("list")
+        if not lister:
+            return
+        try:
+            found = [d for d in lister(self.adb.text().strip()) if d[1] == "device"]
+        except Exception as e:
+            Qw.QMessageBox.warning(self, "Phone", f"adb did not work: {e}")
+            return
+        if not found:
+            Qw.QMessageBox.information(self, "Phone", "No phone found. USB debugging on? Cable in? "
+                                                      "Accept the prompt on the phone.")
+            return
+        labels = [f"{m or '?'}  ({sn})" for sn, _st, m in found]
+        choice, ok = Qw.QInputDialog.getItem(self, "Which phone?", "Connected:", labels, 0, False)
+        if ok:
+            self.pull_serial.setText(found[labels.index(choice)][0])
+
     def _preset_changed(self) -> None:
         music = self.preset.currentData() == "music"
         self.m_box.setEnabled(music)
@@ -374,6 +413,8 @@ class SettingsDialog(Qw.QDialog):
         s.sidecar_ext = self.sidecar.text().strip()
         s.ignore = [ln.strip() for ln in self.ignore.toPlainText().splitlines() if ln.strip()]
         s.adb_path = self.adb.text().strip()
+        s.pull_dir = self.pull_dir.text().strip()
+        s.pull_serial = self.pull_serial.text().strip()
 
 
 class OmittedDialog(Qw.QDialog):
@@ -476,9 +517,14 @@ class MainWindow(Qw.QMainWindow):
         self.show_hidden = Qw.QCheckBox("Show hidden")
         self.show_hidden.setToolTip("Folders you marked as done are hidden; tick to see them again")
         self.show_hidden.toggled.connect(self.apply_filter)
+        self.b_pull = Qw.QPushButton("Pull from phone")
+        self.b_pull.setToolTip("Copies the new files of the phone's folder (Settings > Pull from phone) into this "
+                               "profile's folder. Nothing is deleted anywhere.")
+        self.b_pull.clicked.connect(self.pull_phone)
         top.addWidget(Qw.QLabel("Profile:"))
         top.addWidget(self.profile_combo)
         top.addWidget(b_root)
+        top.addWidget(self.b_pull)
         top.addWidget(self.root_label, 1)
         top.addWidget(b_scan)
         top.addWidget(self.filter)
@@ -505,6 +551,8 @@ class MainWindow(Qw.QMainWindow):
         self.table.setContextMenuPolicy(Qc.Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._tree_menu)
         self.nodes: dict = {}
+        self._press_sel: Optional[list] = None
+        self.table.viewport().installEventFilter(self)
         newest = Qw.QPushButton("Newest first")
         newest.setToolTip("Sort by last modified, newest at the top (or click any column header)")
         newest.clicked.connect(lambda: self.table.sortByColumn(self.c_mod, Qc.Qt.SortOrder.DescendingOrder))
@@ -608,6 +656,7 @@ class MainWindow(Qw.QMainWindow):
         self._show_root()
         self.fill_table()
         self.setWindowTitle(f"MusicSync {__version__} - {self.settings.name}")
+        self.b_pull.setHidden(self.settings.preset != "custom")  # for the video-style profiles
         if self.settings.root and Path(self.settings.root).is_dir():
             Qc.QTimer.singleShot(200, self.rescan)  # the device check follows the scan
         else:
@@ -844,7 +893,7 @@ class MainWindow(Qw.QMainWindow):
             is_new = rule is None
             if rule is None:
                 name = s.key.replace("(loose) ", "", 1) if s.path is None else s.key
-                rule = Rule(name=name, group=core.auto_group(name))
+                rule = Rule(name=name, group=core.DEFAULT_GROUP, group_manual=True)
             self.rows.append(RowData(s, rule, is_new))
         self.fill_table()
         new = sum(1 for r in self.rows if r.is_new)
@@ -1231,6 +1280,61 @@ class MainWindow(Qw.QMainWindow):
                 hide = True
             it.setHidden(hide)
 
+    def eventFilter(self, obj, ev) -> bool:
+        """Remember what was selected when the mouse went down: ticking a box of a selected row must tick the
+        whole selection, whatever the view does with the selection when the click ends."""
+        if obj is self.table.viewport():
+            t = ev.type()
+            if t == Qc.QEvent.Type.MouseButtonPress and ev.button() == Qc.Qt.MouseButton.LeftButton:
+                item = self.table.itemAt(ev.position().toPoint())
+                sel = self.table.selectedItems()
+                self._press_sel = sel if (item is not None and item in sel and len(sel) > 1) else None
+            elif t == Qc.QEvent.Type.MouseButtonRelease:
+                Qc.QTimer.singleShot(0, lambda: setattr(self, "_press_sel", None))
+        return super().eventFilter(obj, ev)
+
+    def _tickable(self, it: Qw.QTreeWidgetItem) -> bool:
+        node = self.nodes.get(it)
+        if node is None or it.isHidden():
+            return False
+        return not (node.kind == "file" and self._omit(self.rows[node.row], node.files[0]))
+
+    def _apply_tick(self, it: Qw.QTreeWidgetItem, dev: str, val: bool) -> None:
+        node = self.nodes[it]
+        rule = self.rows[node.row].rule
+        if node.kind == "top":
+            rule.ticks[dev] = val
+            rule.over(dev).clear()
+        else:
+            over = rule.over(dev)
+            for k in [k for k in over if k == node.rel or k.startswith(node.rel + "/")]:
+                del over[k]
+            over[node.rel] = val
+
+    def _tick_changed(self, it: Qw.QTreeWidgetItem, node: Node, col: int) -> None:
+        """A device box was clicked: do it for every selected row that it belongs to, in the same column."""
+        dev = self.col_dev[col]
+        val = it.checkState(col) == CHECK.Checked
+        sel = self._press_sel or self.table.selectedItems()
+        targets = [it]
+        if it in sel and len(sel) > 1:
+            targets += [o for o in sel if o is not it and self._tickable(o)]
+        order = {"top": 0, "dir": 1, "file": 2}  # a series first, then the folders and files below it
+        for o in sorted(targets, key=lambda x: order[self.nodes[x].kind]):
+            self._apply_tick(o, dev, val)
+        done_rows, tops = set(), []
+        for o in targets:
+            n = self.nodes[o]
+            if n.row not in done_rows:
+                done_rows.add(n.row)
+                self._rules_changed(self.rows[n.row])
+            t = self._top_of(o)
+            if t not in tops:
+                tops.append(t)
+        for t in tops:
+            self._refresh_checks(t)
+        self.apply_filter()
+
     def _item_changed(self, it: Qw.QTreeWidgetItem, col: int) -> None:
         if self._loading:
             return
@@ -1245,31 +1349,16 @@ class MainWindow(Qw.QMainWindow):
             text = it.text(col).strip()
             self._loading = True
             if col == COL_NAME:
-                r.rule.name = text
-                if not r.rule.group_manual:  # the folder letter follows the name until you type one yourself
-                    r.rule.group = core.auto_group(text)
-                    it.setText(COL_GROUP, r.rule.group)
-                    it.setData(COL_GROUP, SORT_ROLE, r.rule.group.lower())
+                r.rule.name = text  # the folder letter is NOT touched: it only changes when you type one
             else:
-                norm = core.normalize_group(text)
-                if norm:
-                    r.rule.group, r.rule.group_manual = norm, True
-                else:  # emptied: back to the automatic letter
-                    r.rule.group, r.rule.group_manual = core.auto_group(r.rule.name), False
-                it.setText(COL_GROUP, r.rule.group)
+                norm = core.normalize_group(text) or core.DEFAULT_GROUP  # emptied: back to the default
+                r.rule.group, r.rule.group_manual = norm, True
+                it.setText(COL_GROUP, norm)
             it.setData(col, SORT_ROLE, it.text(col).lower())
             self._loading = False
         elif col in self.col_dev:
-            dev = self.col_dev[col]
-            val = it.checkState(col) == CHECK.Checked
-            if node.kind == "top":
-                r.rule.ticks[dev] = val
-                r.rule.over(dev).clear()
-            else:
-                over = r.rule.over(dev)
-                for k in [k for k in over if k == node.rel or k.startswith(node.rel + "/")]:
-                    del over[k]
-                over[node.rel] = val
+            self._tick_changed(it, node, col)
+            return
         elif col == self.c_keep:
             if node.kind == "file":
                 return
@@ -1295,6 +1384,32 @@ class MainWindow(Qw.QMainWindow):
     # ------------------------------------------------------------------ settings / devices
     def _adb(self) -> str:
         return core.find_tool("adb", self.settings.adb_path)
+
+    def pull_phone(self) -> None:
+        s = self.settings
+        if not s.pull_dir.strip():
+            Qw.QMessageBox.information(self, "MusicSync", "Set the phone's folder in Settings > Pull from phone first.")
+            return
+        if not s.root or not Path(s.root).is_dir():
+            Qw.QMessageBox.information(self, "MusicSync", "Choose the folder first: it is where the files from the phone go.")
+            return
+        adb, serial, remote, local = self._adb(), s.pull_serial, s.pull_dir.strip(), Path(s.root)
+        fails: list[str] = []
+
+        def work(w: FuncWorker):
+            return core.pull_from_phone(adb, serial, remote, local, progress=lambda m, i, n: w.report(m, i, n),
+                                        log=fails.append, should_cancel=lambda: w.cancelled)
+
+        def done(res):
+            for f in fails:
+                self.logline(f)
+            msg = (f"Pulled {res['pulled']} new files ({res['bytes'] / 1e6:.0f} MB), {res['updated']} updated "
+                   f"(the size had changed), {res['skipped']} already here, {res['failed']} failed.")
+            self.logline(msg)
+            Qw.QMessageBox.information(self, "MusicSync", msg)
+            self.rescan()
+
+        self.run_worker("Pulling from the phone…", work, done, determinate=True)
 
     def open_settings(self) -> None:
         def lister(adb_override: str):
@@ -1323,6 +1438,7 @@ class MainWindow(Qw.QMainWindow):
         if before_all != after_all:
             self.records = {}  # what was counted on the devices may not be true any more
             self._save_records()
+        self.b_pull.setHidden(s.preset != "custom")
         if before_scan != (s.extensions, s.loose_tag, s.preset, s.convert_exts) and s.root:
             self.rescan()
         else:

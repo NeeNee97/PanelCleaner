@@ -53,12 +53,14 @@ def test_scan_rules_persist(qapp, tmp_path):
     t = tops(w)
     assert set(t) == {"Yuru Yuri", "ゆるゆり"}
     yy = t["Yuru Yuri"]
-    assert yy.text(COL_GROUP) == "Y" and "NEW" in yy.text(w.c_status)
+    assert yy.text(COL_GROUP) == "!Current Season" and "NEW" in yy.text(w.c_status)
     yy.setCheckState(w.c_dev["car"], CHECK.Checked)
     jp = t["ゆるゆり"]
-    assert jp.text(COL_GROUP) == ""
+    assert jp.text(COL_GROUP) == "!Current Season"
     jp.setCheckState(w.c_dev["car"], CHECK.Checked)
-    assert "Needs" in jp.text(w.c_status)
+    assert "Needs" not in jp.text(w.c_status)
+    jp.setText(COL_GROUP, "y")
+    assert jp.text(COL_GROUP) == "Y"
     jp.setText(COL_GROUP, "!")  # shorthand
     assert jp.text(COL_GROUP) == "!Current Season"
     jp.setText(COL_NAME, "Yuru Yuri Japanese")
@@ -275,26 +277,121 @@ def test_newest_first_is_the_default_when_opening(qapp, tmp_path):
     w.close()
 
 
-def test_folder_letter_follows_the_series_name_until_typed(qapp, tmp_path):
+def test_new_series_start_in_current_season_and_letters_are_manual(qapp, tmp_path):
     lib = make_lib(tmp_path)
     w = MainWindow(home=tmp_path / "home")
     w.settings.root = str(lib)
     w.rescan()
     wait_idle(w, qapp)
     jp = tops(w)["ゆるゆり"]
-    assert jp.text(COL_GROUP) == ""
-    jp.setText(COL_NAME, "Yuru Yuri Japanese")  # romanised by hand: the letter is worked out from it
-    assert jp.text(COL_GROUP) == "Y"
-    jp.setText(COL_NAME, "Zeta")
-    assert jp.text(COL_GROUP) == "Z"
-    jp.setText(COL_GROUP, "q")  # typed: now it stays
+    assert jp.text(COL_GROUP) == "!Current Season"
+    jp.setText(COL_NAME, "Yuru Yuri Japanese")  # renaming does not touch the letter any more
+    assert jp.text(COL_GROUP) == "!Current Season"
+    jp.setText(COL_GROUP, "q")
     assert jp.text(COL_GROUP) == "Q"
     jp.setText(COL_NAME, "Alpha")
     assert jp.text(COL_GROUP) == "Q"
-    jp.setText(COL_GROUP, "")  # emptied: back to automatic
-    assert jp.text(COL_GROUP) == "A"
-    jp.setText(COL_NAME, "Beta")
-    assert jp.text(COL_GROUP) == "B"
+    jp.setText(COL_GROUP, "")  # emptied: back to the default
+    assert jp.text(COL_GROUP) == "!Current Season"
+    w.close()
+
+
+def test_ticking_one_box_ticks_the_whole_selection(qapp, tmp_path):
+    lib = tmp_path / "lib"
+    for n in "ABCD":
+        (lib / n).mkdir(parents=True)
+        (lib / n / "1.mp3").write_bytes(b"x")
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.root = str(lib)
+    w.rescan()
+    wait_idle(w, qapp)
+    t = tops(w)
+    col = w.c_dev["car"]
+    for n in "ABC":
+        t[n].setSelected(True)
+    t["B"].setCheckState(col, CHECK.Checked)  # clicked one of the selected series
+    assert [t[n].checkState(col) for n in "ABCD"] == [CHECK.Checked] * 3 + [CHECK.Unchecked]
+    rules = {r.series.key: r.rule for r in w.rows}
+    assert [rules[n].ticks.get("car") for n in "ABCD"] == [True, True, True, None] or \
+        [bool(rules[n].ticks.get("car")) for n in "ABCD"] == [True, True, True, False]
+    t["A"].setCheckState(col, CHECK.Unchecked)  # and unticking works the same way
+    assert [t[n].checkState(col) for n in "ABCD"] == [CHECK.Unchecked] * 4
+    # a series that is not part of the selection only changes itself
+    t["A"].setSelected(False), t["B"].setSelected(False), t["C"].setSelected(False)
+    t["D"].setCheckState(col, CHECK.Checked)
+    assert [t[n].checkState(col) for n in "ABCD"] == [CHECK.Unchecked] * 3 + [CHECK.Checked]
+    w.close()
+
+
+def make_fake_adb(tmp_path):
+    """A stand-in for adb.exe (a Python script) that serves a folder as 'the phone'."""
+    import sys
+    script = tmp_path / "fakeadb.py"
+    script.write_text(r"""
+import os, sys, shutil
+args = sys.argv[1:]
+if args[:1] == ["-s"]:
+    args = args[2:]
+root = os.environ["FAKE_PHONE"]
+def real(p):
+    return os.path.join(root, p.lstrip("/"))
+if args[0] == "shell":
+    cmd = args[1]
+    base = cmd.split("'")[1]
+    out = []
+    for d, _dirs, files in os.walk(real(base)):
+        for f in files:
+            full = os.path.join(d, f)
+            ph = "/" + os.path.relpath(full, root).replace(os.sep, "/")
+            out.append(("%d|%s" % (os.path.getsize(full), ph)) if "stat" in cmd else ph)
+    if not out and not os.path.isdir(real(base)):
+        sys.stderr.write("find: No such file or directory\n"); sys.exit(1)
+    print("\n".join(out))
+elif args[0] == "pull":
+    rest = [a for a in args[1:] if a != "-a"]
+    shutil.copyfile(real(rest[0]), rest[1])
+""", encoding="utf-8")
+    if os.name == "nt":
+        return None
+    wrapper = tmp_path / "adb"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_pull_from_phone_button(qapp, tmp_path, monkeypatch):
+    adb = make_fake_adb(tmp_path)
+    if adb is None:
+        pytest.skip("needs a POSIX shell")
+    phone = tmp_path / "phone"
+    cam = phone / "storage/emulated/0/DCIM/OpenCamera"
+    (cam / "sub").mkdir(parents=True)
+    (cam / "VID_1.mp4").write_bytes(b"1111")
+    (cam / "VID_1.srt").write_bytes(b"s")
+    (cam / "sub" / "VID_2.mp4").write_bytes(b"22")
+    monkeypatch.setenv("FAKE_PHONE", str(phone))
+    shown = []
+    monkeypatch.setattr(Qw.QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
+    dest = tmp_path / "dash"
+    dest.mkdir()
+    w = MainWindow(home=tmp_path / "home")
+    w.settings.adb_path = str(adb)
+    assert w.b_pull.isHidden()  # the Music profile has no pull button
+    w.create_profile("Dashcam", "video")
+    assert not w.b_pull.isHidden()
+    w.settings.root = str(dest)
+    w.settings.adb_path = str(adb)
+    w.pull_phone()
+    wait_idle(w, qapp)
+    assert (dest / "VID_1.mp4").read_bytes() == b"1111" and (dest / "sub" / "VID_2.mp4").exists()
+    assert "Pulled 3 new" in shown[-1]
+    w.pull_phone()
+    wait_idle(w, qapp)
+    assert "Pulled 0 new" in shown[-1] and "3 already here" in shown[-1]
+    (cam / "VID_1.mp4").write_bytes(b"11112222")  # grew: it was still being recorded
+    w.pull_phone()
+    wait_idle(w, qapp)
+    assert "1 updated" in shown[-1] and (dest / "VID_1.mp4").read_bytes() == b"11112222"
     w.close()
 
 

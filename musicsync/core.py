@@ -17,6 +17,8 @@ from typing import Callable, Iterable, Optional
 
 AUDIO_EXTS_DEFAULT = ".flac .mp3 .wav .aiff .aif .m4a .alac .aac .ogg .opus .wma .ape .wv .tta .dsf .mka"
 VIDEO_ARGS_DEFAULT = "-c:v hevc_nvenc -crf 51 -preset fast"
+DEFAULT_GROUP = "!Current Season"  # folder letter of every new series; changing it is always by hand
+PHONE_PULL_DEFAULT = "/storage/emulated/0/DCIM/OpenCamera"
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -63,6 +65,8 @@ class Settings:
     ffmpeg_args: str = VIDEO_ARGS_DEFAULT  # custom: ffmpeg options between the input(s) and the output
     sidecar_ext: str = ".srt"  # custom: a file of the same name with this extension is added as an input (blank = none)
     adb_path: str = ""  # blank = bundled / PATH
+    pull_dir: str = PHONE_PULL_DEFAULT  # "Pull from phone": this folder on the phone is copied into the root folder
+    pull_serial: str = ""  # which phone when several are connected (blank = the only one)
     loose_tag: str = "album"  # files lying directly in the root: grouped by this tag, or "none" = one group
     ignore: list = field(default_factory=list)  # file names containing any of these strings are left out
     devices: list = field(default_factory=default_devices)
@@ -468,6 +472,77 @@ def list_adb_devices(adb: str) -> list[tuple[str, str, str]]:
         model = next((p.split(":", 1)[1] for p in parts[2:] if p.startswith("model:")), "")
         out.append((parts[0], parts[1], model))
     return out
+
+
+def _phone_cmd(adb: str, serial: str, *args: str) -> list[str]:
+    return [adb, *(["-s", serial] if serial.strip() else []), *args]
+
+
+def list_phone_files(adb: str, serial: str, remote: str) -> list[tuple[str, Optional[int]]]:
+    """[(path on the phone, size or None)] of every file below `remote`."""
+    base = remote.rstrip("/")
+    q = "'" + base.replace("'", "'\\''") + "'"
+    r = _run(_phone_cmd(adb, serial, "shell", f"find {q} -type f -exec stat -c '%s|%n' {{}} +"), timeout=300)
+    out: list[tuple[str, Optional[int]]] = []
+    for line in r.stdout.decode("utf-8", "replace").replace("\r", "").splitlines():
+        size, sep, path = line.partition("|")
+        if sep and size.strip().isdigit() and path.startswith("/"):
+            out.append((path, int(size)))
+    if out:
+        return out
+    # no stat on this phone: names only (then a file is skipped if one of the same name is already here)
+    r2 = _run(_phone_cmd(adb, serial, "shell", f"find {q} -type f"), timeout=300)
+    names = [x for x in r2.stdout.decode("utf-8", "replace").replace("\r", "").splitlines() if x.startswith("/")]
+    if not names and (r2.returncode != 0):
+        raise RuntimeError((r2.stderr or r.stderr).decode("utf-8", "replace").strip()
+                           or "could not list the folder on the phone")
+    return [(x, None) for x in names]
+
+
+def pull_from_phone(adb: str, serial: str, remote: str, local_root: Path,
+                    progress: Callable[[str, int, int], None] = lambda *_: None,
+                    log: Callable[[str], None] = lambda s: None,
+                    should_cancel: Callable[[], bool] = lambda: False) -> dict[str, int]:
+    """Copies the files of a phone folder that are not on the PC yet (same name and size) into `local_root`,
+    keeping the sub-folders and the file dates. Nothing is ever deleted - on the phone or on the PC."""
+    base = remote.rstrip("/")
+    files = list_phone_files(adb, serial, remote)
+    done = {"pulled": 0, "updated": 0, "skipped": 0, "failed": 0, "bytes": 0}
+    todo = []
+    for path, size in files:
+        rel = [sanitize(p) for p in path[len(base):].strip("/").split("/") if p]
+        if not rel:
+            continue
+        dest = local_root.joinpath(*rel)
+        if dest.exists() and (size is None or dest.stat().st_size == size):
+            done["skipped"] += 1
+        else:
+            todo.append((path, size, dest))
+    for i, (path, size, dest) in enumerate(todo):
+        if should_cancel():
+            log("cancelled")
+            break
+        progress(f"Pulling {dest.name}", i, len(todo))
+        existed = dest.exists()  # a file of another size, e.g. a recording that was still being written
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        try:
+            code, err = _run_cancellable(_phone_cmd(adb, serial, "pull", "-a", path, str(tmp)), should_cancel)
+            if code != 0 or not tmp.exists():
+                raise RuntimeError(err.decode("utf-8", "replace").strip()[-300:] or "adb pull failed")
+            os.replace(tmp, dest)
+            done["updated" if existed else "pulled"] += 1
+            done["bytes"] += dest.stat().st_size
+        except Cancelled:
+            tmp.unlink(missing_ok=True)
+            log("cancelled")
+            break
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            done["failed"] += 1
+            log(f"FAILED {path}: {e}")
+    progress("Done", len(todo), len(todo))
+    return done
 
 
 class Device:

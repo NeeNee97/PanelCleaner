@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -261,3 +262,62 @@ def test_custom_video_conversion_with_subtitles(tmp_path):
                            capture_output=True, text=True).stdout.split()
     assert "video" in probe and "subtitle" in probe  # the .srt of the same name went in
     assert not (tmp_path / "tmp").exists()
+
+
+def _fake_adb(tmp_path):
+    import sys
+    script = tmp_path / "fakeadb.py"
+    script.write_text(r"""
+import os, sys, shutil
+args = sys.argv[1:]
+if args[:1] == ["-s"]:
+    args = args[2:]
+root = os.environ["FAKE_PHONE"]
+def real(p):
+    return os.path.join(root, p.lstrip("/"))
+if args[0] == "shell":
+    cmd = args[1]
+    base = cmd.split("'")[1]
+    if not os.path.isdir(real(base)):
+        sys.stderr.write("find: No such file or directory\n"); sys.exit(1)
+    for d, _dirs, files in os.walk(real(base)):
+        for f in files:
+            full = os.path.join(d, f)
+            ph = "/" + os.path.relpath(full, root).replace(os.sep, "/")
+            print(("%d|%s" % (os.path.getsize(full), ph)) if "stat" in cmd else ph)
+elif args[0] == "pull":
+    rest = [a for a in args[1:] if a != "-a"]
+    shutil.copyfile(real(rest[0]), rest[1])
+""", encoding="utf-8")
+    wrapper = tmp_path / "adb"
+    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {script} "$@"\n')
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+def test_pull_from_phone(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX shell wrapper")
+    adb = _fake_adb(tmp_path)
+    phone = tmp_path / "phone"
+    cam = phone / "storage/emulated/0/DCIM/OpenCamera"
+    (cam / "sub").mkdir(parents=True)
+    (cam / "VID_1.mp4").write_bytes(b"1111")
+    (cam / "VID_1.srt").write_bytes(b"s")
+    (cam / "sub" / "VID_2.mp4").write_bytes(b"22")
+    monkeypatch.setenv("FAKE_PHONE", str(phone))
+    dest = tmp_path / "pc"
+    dest.mkdir()
+    remote = core.PHONE_PULL_DEFAULT
+    r = core.pull_from_phone(adb, "SER123", remote, dest)
+    assert (r["pulled"], r["updated"], r["skipped"], r["failed"]) == (3, 0, 0, 0)
+    assert (dest / "sub" / "VID_2.mp4").read_bytes() == b"22" and not list(dest.rglob("*.part"))
+    r = core.pull_from_phone(adb, "", remote + "/", dest)
+    assert (r["pulled"], r["skipped"]) == (0, 3)
+    (cam / "VID_1.mp4").write_bytes(b"11112222")  # was still being recorded
+    r = core.pull_from_phone(adb, "", remote, dest)
+    assert (r["pulled"], r["updated"], r["skipped"]) == (0, 1, 2)
+    assert (dest / "VID_1.mp4").read_bytes() == b"11112222"
+    with pytest.raises(RuntimeError):
+        core.pull_from_phone(adb, "", "/storage/emulated/0/Nope", dest)
+    assert core.Settings().pull_dir == "/storage/emulated/0/DCIM/OpenCamera"
