@@ -141,6 +141,7 @@ def test_sync_flow_copies_files(qapp, tmp_path, monkeypatch):
     w.rescan()
     wait_idle(w, qapp)
     yy = tops(w)["Yuru Yuri"]
+    yy.setText(COL_GROUP, "y")  # letters are typed by hand now
     yy.setCheckState(w.c_dev["car"], CHECK.Checked)
     shown = []
     monkeypatch.setattr(Qw.QDialog, "exec", lambda self: 1)  # "Copy" in the confirmation window
